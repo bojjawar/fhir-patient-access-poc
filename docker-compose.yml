@@ -1,0 +1,83 @@
+name: fhir-patient-access-poc
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: hapi
+      POSTGRES_USER: hapi
+      POSTGRES_PASSWORD: hapi
+    volumes:
+      - hapi-db:/var/lib/postgresql/data
+
+  hapi:
+    image: hapiproject/hapi:latest
+    depends_on: [db]
+    ports:
+      # Direct, UNSECURED access for loading data and admin. Local use only.
+      - "8080:8080"
+    environment:
+      spring.datasource.url: "jdbc:postgresql://db:5432/hapi"
+      spring.datasource.username: hapi
+      spring.datasource.password: hapi
+      spring.datasource.driverClassName: org.postgresql.Driver
+      spring.jpa.properties.hibernate.dialect: ca.uhn.fhir.jpa.model.dialect.HapiFhirPostgresDialect
+      hapi.fhir.fhir_version: R4
+      # Phase 2 (Provider Access API): lets the gateway run Group/{id}/$export.
+      hapi.fhir.bulk_export_enabled: "true"
+
+  gateway:
+    build: ./gateway
+    depends_on: [hapi]
+    ports:
+      - "8000:8000"
+    environment:
+      PUBLIC_BASE_URL: http://localhost:8000
+      HAPI_BASE_URL: http://hapi:8080/fhir
+      SIGNING_KEY_PATH: /state/keys/signing-key.pem
+      AUDIT_LOG_PATH: /state/logs/audit.jsonl
+      DEMO_PASSWORD: demo
+      ADMIN_KEY: change-me
+    volumes:
+      - gateway-state:/state
+      - ./data:/data:ro
+
+  member-app:
+    build: ./member-app
+    depends_on: [gateway]
+    ports:
+      - "8501:8501"
+    environment:
+      FHIR_BASE_PUBLIC: http://localhost:8000/fhir
+      FHIR_BASE_INTERNAL: http://gateway:8000/fhir
+      CLIENT_ID: member-app
+      REDIRECT_URI: http://localhost:8501/callback
+
+  # One-off tool: docker compose --profile tools run --rm synthea
+  synthea:
+    build: ./synthea
+    profiles: ["tools"]
+    volumes:
+      - ./data:/work
+
+  # One-off tool (Phase 2): a demo provider backend that bulk-exports its attributed members.
+  #   docker compose --profile tools run --rm provider-client keygen
+  #   docker compose --profile tools run --rm provider-client export
+  provider-client:
+    build: ./provider-client
+    profiles: ["tools"]
+    environment:
+      FHIR_BASE_PUBLIC: http://localhost:8000/fhir
+      FHIR_BASE_INTERNAL: http://gateway:8000/fhir
+      CLIENT_ID: provider-demo
+      GROUP_ID: attributed-provider-demo
+    volumes:
+      # The provider's private key lives only in this volume, never in ./data or the gateway.
+      - provider-keys:/keys
+      # Its PUBLIC key set and the export files go to ./data/provider.
+      - ./data:/data
+
+volumes:
+  hapi-db:
+  gateway-state:
+  provider-keys:

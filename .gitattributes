@@ -1,0 +1,3 @@
+# Keep LF line endings everywhere: these files are copied into Linux containers.
+* text=auto eol=lf
+*.png binary
