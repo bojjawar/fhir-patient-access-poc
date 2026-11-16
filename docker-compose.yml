@@ -77,7 +77,24 @@ services:
       # Its PUBLIC key set and the export files go to ./data/provider.
       - ./data:/data
 
+  # One-off tool (Phase 3): a demo NEW payer that asks us for an enrolling member's history.
+  #   docker compose --profile tools run --rm payer-client keygen
+  #   docker compose --profile tools run --rm payer-client request
+  payer-client:
+    build: ./payer-client
+    profiles: ["tools"]
+    environment:
+      FHIR_BASE_PUBLIC: http://localhost:8000/fhir
+      FHIR_BASE_INTERNAL: http://gateway:8000/fhir
+      CLIENT_ID: payer-demo
+      # DEMO ONLY: stands in for the new payer's own enrollment records.
+      ENROLLMENT_SOURCE: http://hapi:8080/fhir
+    volumes:
+      - payer-keys:/keys
+      - ./data:/data
+
 volumes:
   hapi-db:
   gateway-state:
   provider-keys:
+  payer-keys:

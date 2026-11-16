@@ -3,7 +3,7 @@ import jwt
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, Response
 
-from . import bulk
+from . import bulk, p2p
 from .policy import PolicyError, filter_bundle, plan_request, resource_visible, rewrite_urls
 
 router = APIRouter()
@@ -68,8 +68,13 @@ async def _handle(request: Request, path: str):
 
     # Two kinds of token reach this endpoint, and they never mix:
     #   * member token (has a `patient` claim): everything below, pinned to that member
-    #   * system token (no `patient` claim): Provider Access bulk export only (bulk.py)
+    #   * system token (no `patient` claim): what it may do depends on the registered
+    #     client's role. A provider gets bulk export only (bulk.py); another payer
+    #     gets $member-match and consent-gated member data only (p2p.py).
     if not patient:
+        client = s.backend_clients.get(claims.get("client_id")) or {}
+        if client.get("role") == "payer":
+            return await p2p.handle(request, path, claims, client, log)
         return await bulk.handle(request, path, claims, log)
 
     log.update(client_id=claims.get("client_id"), patient=patient, scope=scope)

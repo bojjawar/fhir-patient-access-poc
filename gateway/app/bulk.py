@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .policy import PolicyError, export_line_visible, group_member_ids, plan_system_request
+from .policy import (FINANCIAL_TYPES, PolicyError, export_line_visible, group_member_ids, plan_system_request,
+                     redact_financials)
 
 FHIR_JSON = "application/fhir+json"
 NDJSON = "application/fhir+ndjson"
@@ -207,11 +208,16 @@ async def _download(request: Request, file_id: str, client_id: str, log: dict):
                 if not line.strip():
                     continue
                 try:
-                    ok = allowed(json.loads(line))
+                    resource = json.loads(line)
+                    ok = allowed(resource)
                 except ValueError:
                     ok = False      # a line we can't read is a line we don't send
                 if ok:
                     kept += 1
+                    # Providers don't get cost amounts (CMS excludes remittances and
+                    # cost-sharing from Provider Access), so claims are rewritten.
+                    if resource.get("resourceType") in FINANCIAL_TYPES:
+                        line = json.dumps(redact_financials(resource), separators=(",", ":"))
                     yield line + "\n"
                 else:
                     dropped += 1

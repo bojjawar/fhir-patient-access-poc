@@ -16,6 +16,8 @@ COMPARTMENT_FIELDS = {
     "CareTeam": "subject",
     "Claim": "patient",
     "Condition": "subject",
+    # Phase 3: a member can see their own data-sharing consents (who they opted in for).
+    "Consent": "patient",
     "Coverage": "beneficiary",
     "Device": "patient",
     "DiagnosticReport": "subject",
@@ -209,8 +211,9 @@ def rewrite_urls(body: dict, upstream_base: str, public_base: str) -> dict:
 #     resource types its scopes allow)
 #   * every line of every output file is checked again before it leaves.
 
-# What a bulk export may contain: member data only, no reference data.
-EXPORT_TYPES = {"Patient"} | set(COMPARTMENT_FIELDS)
+# What a bulk export may contain: member data only, no reference data, and not
+# the member's consent records (those are between the member and other payers).
+EXPORT_TYPES = ({"Patient"} | set(COMPARTMENT_FIELDS)) - {"Consent"}
 # The only kick-off parameters we accept; anything else is refused.
 EXPORT_PARAMS = {"_type", "_since", "_outputFormat"}
 NDJSON_FORMATS = {"application/fhir+ndjson", "application/ndjson", "ndjson"}
@@ -337,3 +340,229 @@ def export_line_visible(resource: dict, member_ids: set, types) -> bool:
     It must be a type this export asked for AND belong to an attributed member.
     """
     return resource.get("resourceType") in types and owning_patient(resource) in member_ids
+
+
+# ---------------------------------------------------------------- cost data
+#
+# CMS-0057-F excludes "provider remittances and enrollee cost-sharing" from both
+# the Provider Access and the Payer-to-Payer APIs. The member still sees these
+# amounts through the Patient Access API; other organisations do not.
+
+FINANCIAL_TYPES = {"ExplanationOfBenefit", "Claim"}
+_FINANCIAL_TOP = {"total", "payment", "benefitBalance", "adjudication"}
+_FINANCIAL_ITEM = {"adjudication", "net", "unitPrice", "factor"}
+
+
+def redact_financials(resource: dict) -> dict:
+    """Return a copy of a claim/EOB without amounts. Other resources come back unchanged."""
+    if resource.get("resourceType") not in FINANCIAL_TYPES:
+        return resource
+
+    def strip_item(item: dict) -> dict:
+        out = {k: v for k, v in item.items() if k not in _FINANCIAL_ITEM}
+        for nested in ("detail", "subDetail"):          # line items can nest two levels deep
+            if isinstance(out.get(nested), list):
+                out[nested] = [strip_item(d) for d in out[nested] if isinstance(d, dict)]
+        return out
+
+    out = {k: v for k, v in resource.items() if k not in _FINANCIAL_TOP}
+    for key in ("item", "addItem"):
+        if isinstance(out.get(key), list):
+            out[key] = [strip_item(i) for i in out[key] if isinstance(i, dict)]
+    return out
+
+
+# ================================================================ Payer-to-Payer API
+#
+# Phase 3. A member who joins a new health plan can opt in to having their
+# history sent over from this (the previous) plan. The new payer's backend:
+#
+#   1. POST /fhir/Patient/$member-match   "do you know this member? here is their consent"
+#   2. GET  /fhir/Patient/{id}/$everything   the member's data, minus cost amounts
+#
+# The member's opt-in is a FHIR Consent resource. It is the ONLY thing that
+# authorises step 2: no active consent naming this payer, no data.
+
+PAYER_PAGE_PARAMS = {"_getpages", "_getpagesoffset", "_count", "_bundletype", "_pretty"}
+CONSENT_POLICIES = ("#regular", "#sensitive")       # the two HRex consent policies
+RECIPIENT_ROLE, SOURCE_ROLE = "IRCP", "performer"   # actor roles inside the Consent
+
+
+@dataclass
+class PayerRequest:
+    kind: str                     # 'member_match', 'everything' or 'page'
+    patient_id: str = ""          # everything
+    page_id: str = ""             # page
+    params: tuple = ()            # (name, value) pairs sent to HAPI
+
+
+def system_scope_allows(scope_str: str, resource_type: str, action: str) -> bool:
+    return any(rtype in ("*", resource_type) and action in perms
+               for rtype, perms in filter(None, (_system_scope(s) for s in scope_str.split())))
+
+
+def has_system_wildcard_read(scope_str: str) -> bool:
+    return any(rtype == "*" and "r" in perms
+               for rtype, perms in filter(None, (_system_scope(s) for s in scope_str.split())))
+
+
+def plan_payer_request(method: str, path: str, params: list, scope: str) -> PayerRequest:
+    """Decide what another payer's system token may do, or refuse it."""
+    parts = [p for p in path.split("/") if p]
+
+    # The single non-GET interaction in the whole API. $member-match is defined
+    # as POST because it carries the member's demographics and consent in the body.
+    if parts == ["Patient", "$member-match"]:
+        if method != "POST":
+            raise PolicyError(405, "$member-match must be a POST")
+        if not system_scope_allows(scope, "Patient", "r"):
+            raise PolicyError(403, "Token scope does not allow member matching")
+        if params:
+            raise PolicyError(400, "$member-match takes no URL parameters")
+        return PayerRequest("member_match")
+
+    if method != "GET":
+        raise PolicyError(405, "The Payer-to-Payer API is read-only apart from $member-match")
+
+    # The matched member's record: Patient/[id]/$everything
+    if len(parts) == 3 and parts[0] == "Patient" and parts[2] == "$everything":
+        if not _ID_RE.match(parts[1]):
+            raise PolicyError(404, "Resource not found")
+        if not has_system_wildcard_read(scope):
+            raise PolicyError(403, "$everything requires system/*.read")
+        if any(k != "_count" for k, _ in params):
+            raise PolicyError(400, "Only _count is supported on $everything")
+        return PayerRequest("everything", patient_id=parts[1], params=tuple(params))
+
+    # Next page of an earlier $everything: GET [base]?_getpages=...
+    if not parts:
+        page_ids = [v for k, v in params if k == "_getpages"]
+        if len(page_ids) != 1 or not _ID_RE.match(page_ids[0]) or any(k not in PAYER_PAGE_PARAMS for k, _ in params):
+            raise PolicyError(400, "Unsupported paging request")
+        return PayerRequest("page", page_id=page_ids[0], params=tuple(params))
+
+    raise PolicyError(403, "Payer tokens can only use $member-match and Patient/[id]/$everything")
+
+
+def _codes(concepts) -> set:
+    """All coding.code values in a CodeableConcept or a list of them."""
+    if isinstance(concepts, dict):
+        concepts = [concepts]
+    return {c.get("code") for cc in concepts or [] if isinstance(cc, dict)
+            for c in cc.get("coding") or [] if isinstance(c, dict)}
+
+
+def _actor_identifier(consent: dict, role: str):
+    """(system, value) of the organisation playing `role` in the consent, or None."""
+    for actor in (consent.get("provision") or {}).get("actor") or []:
+        if isinstance(actor, dict) and role in _codes(actor.get("role")):
+            ident = (actor.get("reference") or {}).get("identifier") or {}
+            return ident.get("system"), ident.get("value")
+    return None
+
+
+def consent_refusal(consent: dict, recipient: dict, source: dict, today: str) -> str | None:
+    """Why this Consent does NOT authorise sending data to `recipient`. None means it does.
+
+    `recipient` and `source` are {"system", "value"} organisation identifiers:
+    the payer asking for the data, and us. `today` is an ISO date (YYYY-MM-DD).
+    Modelled on the Da Vinci HRex consent profile; every check must pass.
+    """
+    if not isinstance(consent, dict) or consent.get("resourceType") != "Consent":
+        return "not a Consent resource"
+    if consent.get("status") != "active":
+        return "consent is not active"
+    if "patient-privacy" not in _codes(consent.get("scope")):
+        return "consent scope must be patient-privacy"
+    if "IDSCL" not in _codes(consent.get("category")):
+        return "consent category must be IDSCL (information disclosure)"
+    if not any(str(p.get("uri", "")).endswith(CONSENT_POLICIES)
+               for p in consent.get("policy") or [] if isinstance(p, dict)):
+        return "consent policy must be the HRex regular or sensitive policy"
+
+    provision = consent.get("provision") or {}
+    if provision.get("type", "permit") != "permit":
+        return "consent does not permit disclosure"
+    period = provision.get("period") or {}
+    start, end = str(period.get("start", ""))[:10], str(period.get("end", ""))[:10]
+    if not start or not end:
+        return "consent needs a start and an end date"
+    if not (start <= today <= end):                 # ISO dates compare correctly as text
+        return "consent is not in effect today"
+
+    # The consent must name the two parties: us as the source, the caller as the
+    # recipient. This is what stops payer B from using a consent given to payer A.
+    if _actor_identifier(consent, SOURCE_ROLE) != (source.get("system"), source.get("value")):
+        return "consent does not name this payer as the data source"
+    if _actor_identifier(consent, RECIPIENT_ROLE) != (recipient.get("system"), recipient.get("value")):
+        return "consent does not name the requesting payer as recipient"
+    return None
+
+
+def match_member(candidates: list, member_patient: dict, coverage: dict) -> dict | None:
+    """The one Patient that the new payer's details identify, or None.
+
+    All of these must agree: family name, first given name, birth date, gender
+    (when sent) and the member ID from the member's old coverage. Zero matches
+    and several matches are both "no match": we never guess.
+    """
+    name = (member_patient.get("name") or [{}])[0]
+    family = str(name.get("family", "")).strip().lower()
+    given = str((name.get("given") or [""])[0]).strip().lower()
+    birth, gender = member_patient.get("birthDate"), member_patient.get("gender")
+    member_id = str(coverage.get("subscriberId") or "").strip()
+    if not (family and given and birth and member_id):
+        return None
+
+    def same_person(p: dict) -> bool:
+        names = {(str(n.get("family", "")).lower(), str((n.get("given") or [""])[0]).lower())
+                 for n in p.get("name") or []}
+        ids = {i.get("value") for i in p.get("identifier") or []}
+        return ((family, given) in names and p.get("birthDate") == birth and member_id in ids
+                and (not gender or not p.get("gender") or p.get("gender") == gender))
+
+    matches = [p for p in candidates if p.get("resourceType") == "Patient" and same_person(p)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def stored_consent(consent: dict, patient_id: str, consent_id: str) -> dict:
+    """The Consent we keep on file: only the fields we checked, re-pointed at our Patient.
+
+    We never store the caller's document as-is; anything we did not validate is left out.
+    """
+    provision = consent.get("provision") or {}
+    return {
+        "resourceType": "Consent", "id": consent_id, "status": "active",
+        "scope": consent.get("scope"), "category": consent.get("category"),
+        "patient": {"reference": f"Patient/{patient_id}"},
+        "dateTime": consent.get("dateTime"),
+        "performer": [{"reference": f"Patient/{patient_id}"}],
+        "policy": [{"uri": p["uri"]} for p in consent.get("policy") or []
+                   if isinstance(p, dict) and str(p.get("uri", "")).endswith(CONSENT_POLICIES)],
+        "provision": {
+            "type": "permit", "period": provision.get("period"),
+            "actor": [a for a in provision.get("actor") or []
+                      if isinstance(a, dict) and _codes(a.get("role")) & {RECIPIENT_ROLE, SOURCE_ROLE}],
+            "action": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/consentaction",
+                                    "code": "disclose"}]}],
+        },
+    }
+
+
+def filter_payer_bundle(bundle: dict, patient_id: str):
+    """What another payer may receive from a member's $everything.
+
+    Same compartment check as for the member, then: consent records are held
+    back and cost amounts are removed. Returns (bundle, dropped), where `dropped`
+    counts resources outside the member's compartment (it should always be 0).
+    """
+    bundle, dropped = filter_bundle(bundle, patient_id)
+    kept = []
+    for entry in bundle.get("entry") or []:
+        resource = entry.get("resource") or {}
+        if resource.get("resourceType") == "Consent":
+            continue
+        kept.append({**entry, "resource": redact_financials(resource)})
+    if "entry" in bundle:
+        bundle["entry"] = kept
+    return bundle, dropped

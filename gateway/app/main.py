@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import auth, fhir_proxy
 from .audit import AuditLog
 from .bulk import ExportJobs
+from .p2p import P2PPages
 from .config import Settings
 
 
@@ -25,6 +26,7 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
     app.state.store = auth.TokenStore()
     app.state.audit = AuditLog(settings.audit_path)
     app.state.exports = ExportJobs()
+    app.state.p2p_pages = P2PPages()
     app.state.http = httpx.AsyncClient(transport=transport, timeout=60)
 
     # Browser-based member apps call the FHIR API directly, so allow CORS.

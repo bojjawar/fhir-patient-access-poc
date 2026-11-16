@@ -26,6 +26,7 @@ class AuditLog:
         members_by_client = defaultdict(set)
         by_type = defaultdict(int)
         exports_by_client = defaultdict(int)
+        p2p_members = defaultdict(set)
         denied = 0
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
@@ -47,10 +48,15 @@ class AuditLog:
                     # a `job` and a `group`.
                     if e.get("job") and e.get("group") and e.get("status") == 202:
                         exports_by_client[e.get("client_id")] += 1
+                    # Payer-to-Payer: members whose data actually went to another payer.
+                    if e.get("role") == "payer" and e.get("member") and e.get("status") == 200 \
+                            and "entries" in e:
+                        p2p_members[e.get("client_id")].add(e["member"])
         return {
             "total_calls": calls,
             "error_or_denied_calls": denied,
             "unique_members_by_app": {k: len(v) for k, v in members_by_client.items()},
             "calls_by_resource_type": dict(by_type),
             "bulk_exports_by_provider": dict(exports_by_client),
+            "members_sent_to_payer": {k: len(v) for k, v in p2p_members.items()},
         }

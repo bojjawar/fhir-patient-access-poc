@@ -12,16 +12,30 @@ DEFAULT_CLIENTS = {
 # Phase 2: backend (system-to-system) clients for the Provider Access API.
 # Each one authenticates with a signed JWT (private_key_jwt), so we store only
 # its PUBLIC keys: either inline under "jwks" or in a JWKS file at "jwks_path".
+#   role:   "provider" (bulk export of attributed members, the default) or
+#           "payer" (Phase 3: $member-match and consent-gated member data)
 #   scopes: the most this client may ever be granted
-#   groups: ids of the attribution Group(s) this provider may export
+#   groups: (provider) ids of the attribution Group(s) it may export
+#   organization: (payer) how member consents identify this payer as recipient
+NPI = "http://hl7.org/fhir/sid/us-npi"
 DEFAULT_BACKEND_CLIENTS = {
     "provider-demo": {
         "name": "Demo provider group practice",
+        "role": "provider",
         "jwks_path": "/data/provider/provider-demo.jwks.json",
         "scopes": ["system/*.read"],
         "groups": ["attributed-provider-demo"],
-    }
+    },
+    "payer-demo": {
+        "name": "Demo new health plan",
+        "role": "payer",
+        "jwks_path": "/data/payer/payer-demo.jwks.json",
+        "scopes": ["system/*.read"],
+        "organization": {"system": NPI, "value": "1999999984"},
+    },
 }
+# Who WE are in a consent: the payer the member is leaving (made-up NPI).
+DEFAULT_ORGANIZATION = {"system": NPI, "value": "1888888885"}
 
 
 class Settings:
@@ -36,6 +50,7 @@ class Settings:
             "access_token_ttl": int(os.getenv("ACCESS_TOKEN_TTL", "3600")),
             "clients": json.loads(os.getenv("SMART_CLIENTS", "null")) or DEFAULT_CLIENTS,
             "backend_clients": json.loads(os.getenv("BACKEND_CLIENTS", "null")) or DEFAULT_BACKEND_CLIENTS,
+            "organization": json.loads(os.getenv("PAYER_ORGANIZATION", "null")) or DEFAULT_ORGANIZATION,
             # System tokens are short-lived on purpose: there is no refresh token,
             # the client just signs a new assertion.
             "system_token_ttl": int(os.getenv("SYSTEM_TOKEN_TTL", "300")),
@@ -50,6 +65,7 @@ class Settings:
         self.access_token_ttl = env["access_token_ttl"]
         self.clients = env["clients"]
         self.backend_clients = env["backend_clients"]
+        self.organization = env["organization"]
         self.system_token_ttl = env["system_token_ttl"]
 
     @property

@@ -115,8 +115,14 @@ class FakeHapi:
                 "requiresAccessToken": False,
                 "output": [{"type": "Patient", "url": f"{HAPI}/Binary/f1"},
                            {"type": "Condition", "url": f"{HAPI}/Binary/f2"},
+                           {"type": "ExplanationOfBenefit", "url": f"{HAPI}/Binary/f3"},
                            {"type": "Group", "url": f"{HAPI}/Binary/f9"}],     # a type nobody asked for
                 "error": []})
+        if path == "/Binary/f3":
+            return httpx.Response(200, content=_ndjson(
+                {"resourceType": "ExplanationOfBenefit", "id": "e1", "patient": {"reference": "Patient/p1"},
+                 "payment": {"amount": {"value": 80}}, "total": [{"amount": {"value": 100}}],
+                 "item": [{"sequence": 1, "productOrService": {"text": "visit"}, "net": {"value": 100}}]}))
         if path == "/Binary/f1":
             return httpx.Response(200, content=_ndjson({"resourceType": "Patient", "id": "p1"},
                                                        {"resourceType": "Patient", "id": "p2"}))
@@ -289,6 +295,20 @@ def test_bulk_export_flow_and_cohort_filter(env):
 
     m = client.get("/admin/metrics", headers={"X-Admin-Key": "k"}).json()
     assert m["bulk_exports_by_provider"] == {"provider-a": 1}
+
+
+def test_bulk_export_has_no_cost_amounts(env):
+    client, _, _ = env
+    at = _token(client).json()["access_token"]
+    assert client.get("/fhir/Group/g1/$export", params={"_type": "ExplanationOfBenefit"},
+                      headers={**_auth(at), "Prefer": "respond-async"}).status_code == 202
+    client.get("/fhir/$export-poll-status?_jobId=job1", headers=_auth(at))
+    manifest = client.get("/fhir/$export-poll-status?_jobId=job1", headers=_auth(at)).json()
+    assert [f["type"] for f in manifest["output"]] == ["ExplanationOfBenefit"]
+    eob = json.loads(client.get("/fhir/Binary/f3", headers=_auth(at)).text)
+    # The claim is there, with what was done, but not what it cost or what was paid.
+    assert eob["id"] == "e1" and eob["item"] == [{"sequence": 1, "productOrService": {"text": "visit"}}]
+    assert "payment" not in eob and "total" not in eob
 
 
 def test_one_provider_cannot_reach_anothers_export(env):

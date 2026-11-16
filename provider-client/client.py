@@ -132,6 +132,11 @@ def export(types: str = ""):
         print(f"3. Export finished: {len(manifest['output'])} file(s)")
 
         os.makedirs(EXPORT_DIR, exist_ok=True)
+        # File numbers differ from run to run, so clear the last export first.
+        # Otherwise old files sit beside new ones and look like part of this export.
+        for old in os.listdir(EXPORT_DIR):
+            if old.endswith(".ndjson"):
+                os.remove(os.path.join(EXPORT_DIR, old))
         counts, members = collections.Counter(), set()
         for i, item in enumerate(manifest["output"], 1):
             path = os.path.join(EXPORT_DIR, f"{item['type']}-{i}.ndjson")

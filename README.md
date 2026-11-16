@@ -10,6 +10,7 @@ A working proof of concept for the **CMS-0057-F Patient Access API**: a health p
 - **Audit and metrics:** every call is written to a JSON-lines audit log. An admin endpoint rolls it up into the usage numbers CMS asks payers to report (unique members per app).
 - **Demo member app:** a third-party "health wallet" app that connects to the payer and shows the member's claims and conditions.
 - **Provider Access API (Phase 2):** a provider's backend system authenticates with a signed JWT (**SMART Backend Services**, `client_credentials` + `private_key_jwt`) and bulk-exports the members attributed to it with `Group/{id}/$export` (FHIR Bulk Data, NDJSON).
+- **Payer-to-Payer API (Phase 3):** a member's new health plan finds the member with `$member-match` and receives their history, authorised only by the member's opt-in, which is stored as a FHIR `Consent` and re-checked on every request.
 
 ## Architecture (C4 container view)
 
@@ -18,6 +19,7 @@ flowchart TB
     member([Member]) -->|uses| app[Member app<br/>FastAPI :8501]
     app -->|SMART auth + FHIR calls| gw
     prov[Provider backend<br/>provider-client] -->|signed JWT + bulk export| gw
+    newpayer[New payer backend<br/>payer-client] -->|signed JWT + member-match + consent| gw
     subgraph platform[Payer FHIR platform]
         gw[SMART gateway :8000<br/>auth server · policy · audit]
         hapi[(HAPI FHIR R4 :8080)]
@@ -35,6 +37,7 @@ flowchart TB
 | `synthea` | Stands in for the integration layer that maps MMIS / claims / UM data to FHIR |
 | `member-app` | A third-party app the member chooses |
 | `provider-client` | A provider organisation's backend (EHR or population-health system) pulling data for its attributed patients |
+| `payer-client` | Another health plan's backend, fetching the history of a member who has just enrolled with it |
 
 ## Run it
 
@@ -88,6 +91,35 @@ docker compose --profile tools run --rm provider-client export Patient,Condition
 
 Files land in `./data/provider/export`. With the seeded Synthea data this is 26 files and about 7,000 resources for the 10 attributed members.
 
+## Payer-to-Payer API (Phase 3)
+
+When a member moves to a new health plan, the new plan can ask the previous plan for the member's history, **if the member opts in**. In this POC the gateway is the previous payer and `payer-client` plays the new one.
+
+1. **Token.** The new payer authenticates exactly like a provider (signed JWT, `client_credentials`). Its client is registered with the role `payer`, which gives it a different, equally narrow set of permissions.
+2. **`POST /fhir/Patient/$member-match`.** The new payer sends three things: the member's details as it knows them, the member's old coverage (their member ID with us), and the **Consent** the member signed.
+   - The consent is checked first: active, a disclosure consent, in effect today, naming us as the source and the caller as the recipient.
+   - Then the member is matched on family name, first name, birth date, gender and member ID. It must be exactly one person; no match and several matches get the same answer.
+   - The consent is filed in HAPI against our Patient, and our id for the member is returned.
+3. **`GET /fhir/Patient/{id}/$everything`.** Returns the member's record, page by page. Before every page the gateway re-reads the Consent from HAPI. No active consent naming this payer means `404`.
+
+What the new payer receives has **no cost amounts** (totals, payments, line-item prices and adjudication are removed) and no consent records. CMS excludes remittances and cost-sharing from this API and from Provider Access, so the same redaction now applies to provider bulk exports. The member still sees amounts through the Patient Access API.
+
+Run it:
+
+```bash
+# 1. The new payer makes its key pair and hands over the public key
+docker compose --profile tools run --rm payer-client keygen
+
+# 2. The new payer requests an enrolling member's history (add a number 1-30 for another member)
+docker compose --profile tools run --rm payer-client request
+
+# 3. See the consent on file, then withdraw it: the next request gets 404
+docker compose exec gateway python p2p_consents.py list
+docker compose exec gateway python p2p_consents.py withdraw <consent-id>
+```
+
+The data lands in `./data/payer/received`.
+
 ## Screenshots
 
 Taken from the stack running locally with 30 synthetic Synthea members loaded.
@@ -137,7 +169,7 @@ curl -s -H "X-Admin-Key: change-me" http://localhost:8000/admin/metrics | jq
 
 ## Tests
 
-The gateway has 56 tests. They cover the full login flow, PKCE, code reuse, refresh rotation, scope limits, cross-member access attempts and the response filter, and for the Provider Access API: client assertion checks, replay, scope limits, the export flow, the per-line cohort filter and cross-provider access attempts. They run against a fake HAPI, so Docker isn't needed:
+The gateway has 80 tests. They cover the full login flow, PKCE, code reuse, refresh rotation, scope limits, cross-member access attempts and the response filter. For the Provider Access API: client assertion checks, replay, scope limits, the export flow, the per-line cohort filter and cross-provider access attempts. For Payer-to-Payer: every consent check, member matching, consent withdrawal and expiry, cost redaction, and that member, provider and payer tokens can't do each other's jobs. They run against a fake HAPI, so Docker isn't needed:
 
 ```bash
 cd gateway
@@ -149,7 +181,7 @@ python -m pytest -q
 
 All rules are in `gateway/app/policy.py`:
 
-1. **Read-only:** anything other than GET returns 405.
+1. **Read-only:** anything other than GET returns 405. The single exception is `POST Patient/$member-match` from a registered payer client (rule 12).
 2. **Pinned searches:** the client can't set `patient`, `subject`, `beneficiary` or `_id`. The gateway sets them from the token's `patient` claim.
 3. **Reads of another member's resources return 404,** so a client can't confirm that another member exists.
 4. **`_has` and `_revinclude` are refused,** because they can pull in other members' data.
@@ -164,6 +196,14 @@ Provider Access adds the same two ideas for a group instead of one member (rules
 10. **Per-line check:** every line of every output file must be a requested type and belong to a member who was on the attribution list at kick-off, or it is dropped and counted in the audit log.
 11. **Another provider's group, job or file returns 404,** the same way another member's record does.
 
+Payer-to-Payer (rules in `policy.py`, flow in `p2p.py`):
+
+12. **One narrow write:** `$member-match` is the only POST in the API, and only a client registered as a payer can call it. It can do one thing to stored data: file a consent the gateway has validated and rebuilt. Every other write is still 405 for everyone.
+13. **Consent is the authorisation.** Data goes to another payer only while an active `Consent` on file permits disclosure today and names that payer as recipient and us as source. It is re-read from HAPI on every request, so withdrawal takes effect immediately. A consent given to payer A is useless to payer B.
+14. **Consent before lookup, and no guessing.** An unacceptable consent is refused before any member search runs. A match needs name, birth date and member ID to agree on exactly one person.
+15. **No consent, unknown member, expired and withdrawn all return the same 404.**
+16. **No cost amounts leave for other organisations.** Claims and EOBs sent to payers and providers have totals, payments, prices and adjudication removed.
+
 ## POC shortcuts (deliberate)
 
 - Member sign-in is mocked: pick a Synthea member and use the demo password. A real payer uses its member identity provider and identity proofing.
@@ -173,10 +213,13 @@ Provider Access adds the same two ideas for a group instead of one member (rules
 - Provider registration is a JWKS file in `./data/provider` that the gateway reads. A real payer registers a `jwks_uri` over TLS after vetting the organisation.
 - The attribution Group is just the first 10 living members. Real attribution comes from claims and PCP assignment (Da Vinci Member Attribution), and members can opt out of provider access.
 - Export jobs are tracked in memory, so a gateway restart forgets them. Cancelling a job with `DELETE` is not supported, which keeps the API strictly read-only.
+- Payer-to-Payer trust is the same signed-JWT registration as for providers. Real payers use mutual TLS and UDAP with a trust framework. The consent is modelled on the Da Vinci HRex consent profile but is not validated against it, and nothing checks that the member really signed it.
+- Payer-to-Payer returns the whole record. The CMS rule limits it to five years of data and adds prior authorisations, which this POC does not have. Sensitive-data segmentation (the "regular" versus "sensitive" consent policy) is not implemented: both are treated alike.
+- The demo new payer reads its "enrollment record" for the member straight from the unsecured HAPI port. A real payer has its own enrollment data.
 
 ## Roadmap
 
 - **Phase 2 (done):** Provider Access API with SMART Backend Services (`client_credentials` + signed JWT) and a bulk `$export` of attributed members. Still open: member opt-out, and a real attribution process.
-- **Phase 3:** Payer-to-Payer exchange, with member opt-in stored as FHIR `Consent`.
+- **Phase 3 (done):** Payer-to-Payer exchange, with member opt-in stored as FHIR `Consent`. Still open: five-year limit, sensitive-data segmentation, UDAP/mTLS trust.
 - **Phase 4:** Prior authorization (Da Vinci CRD / DTR / PAS).
 - **AWS deployment:** ECS Fargate or EC2, RDS Postgres, API Gateway or ALB, and Cognito as the member IdP.
