@@ -27,6 +27,7 @@ class AuditLog:
         by_type = defaultdict(int)
         exports_by_client = defaultdict(int)
         p2p_members = defaultdict(set)
+        pa_decisions = defaultdict(int)
         denied = 0
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
@@ -52,6 +53,10 @@ class AuditLog:
                     if e.get("role") == "payer" and e.get("member") and e.get("status") == 200 \
                             and "entries" in e:
                         p2p_members[e.get("client_id")].add(e["member"])
+                    # Prior authorization: how requests were decided when submitted.
+                    # (CMS asks payers to publish approval and denial rates.)
+                    if e.get("path") == "Claim/$submit" and e.get("decision"):
+                        pa_decisions[e["decision"]] += 1
         return {
             "total_calls": calls,
             "error_or_denied_calls": denied,
@@ -59,4 +64,5 @@ class AuditLog:
             "calls_by_resource_type": dict(by_type),
             "bulk_exports_by_provider": dict(exports_by_client),
             "members_sent_to_payer": {k: len(v) for k, v in p2p_members.items()},
+            "prior_auth_decisions_at_submission": dict(pa_decisions),
         }

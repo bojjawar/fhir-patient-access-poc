@@ -13,6 +13,13 @@ Usage:
     docker compose --profile tools run --rm provider-client keygen
     docker compose --profile tools run --rm provider-client export
     docker compose --profile tools run --rm provider-client export Patient,Condition
+
+Prior authorization (Phase 4), for one of the attributed patients:
+  prior-auth [patient-id]   coverage check, documentation, then three requests that
+                            come back pended, denied and approved
+  inquire <request-id>      the current answer to an earlier request
+
+    docker compose --profile tools run --rm provider-client prior-auth
 """
 import collections
 import json
@@ -159,10 +166,100 @@ def export(types: str = ""):
         print(f"   {sum(counts.values())} resources in total, for {len(members)} distinct members")
 
 
+# ---------------------------------------------------------------- prior authorization (Phase 4)
+
+SERVICE_SYSTEM = "http://example.org/fhir/CodeSystem/demo-services"
+PA_SCOPE = "system/*.read system/Claim.c"       # reading, plus permission to submit a request
+
+
+def _first_attributed_patient() -> str:
+    """A patient of ours to ask about: the first one in the last bulk export."""
+    if os.path.isdir(EXPORT_DIR):
+        for name in sorted(os.listdir(EXPORT_DIR)):
+            if name.startswith("Patient-"):
+                with open(os.path.join(EXPORT_DIR, name), encoding="utf-8") as f:
+                    return json.loads(f.readline())["id"]
+    sys.exit("Give a patient id, or run the 'export' command first so there is a patient list to pick from.")
+
+
+def _submit(http: httpx.Client, auth: dict, patient_id: str, code: str, answers: dict | None, questionnaire_url: str = ""):
+    """Send one prior authorization request (a Bundle: Claim + optional QuestionnaireResponse)."""
+    entries = [{"resource": {
+        "resourceType": "Claim", "status": "active", "use": "preauthorization",
+        "patient": {"reference": f"Patient/{patient_id}"},
+        "item": [{"sequence": 1, "productOrService": {"coding": [{"system": SERVICE_SYSTEM, "code": code}]}}]}}]
+    if answers is not None:
+        entries.append({"resource": {
+            "resourceType": "QuestionnaireResponse", "status": "completed", "questionnaire": questionnaire_url,
+            "item": [{"linkId": k, "answer": [{"valueBoolean" if isinstance(v, bool) else "valueInteger": v}]}
+                     for k, v in answers.items()]}})
+    r = http.post(f"{FHIR_INTERNAL}/Claim/$submit", headers=auth,
+                  json={"resourceType": "Bundle", "type": "collection", "entry": entries})
+    if r.status_code != 200:
+        sys.exit(f"   Request refused: HTTP {r.status_code} {r.text}")
+    response = r.json()["entry"][0]["resource"]
+    ref = f", reference {response['preAuthRef']} valid to {response['preAuthPeriod']['end']}" if "preAuthRef" in response else ""
+    print(f"   -> {response['disposition']}{ref}")
+    return response["request"]["reference"].split("/")[1]
+
+
+def inquire(claim_id: str):
+    with httpx.Client(timeout=120) as http:
+        auth = Auth(http, PA_SCOPE).headers()
+        r = http.post(f"{FHIR_INTERNAL}/Claim/$inquire", headers=auth, json={
+            "resourceType": "Bundle", "type": "collection",
+            "entry": [{"resource": {"resourceType": "Claim", "use": "preauthorization", "identifier": [{"value": claim_id}]}}]})
+        if r.status_code != 200:
+            sys.exit(f"Inquiry refused: HTTP {r.status_code} {r.text}")
+        response = r.json()["entry"][0]["resource"]
+        print(f"{claim_id}: {response['disposition']}")
+
+
+def prior_auth(patient_id: str = ""):
+    patient_id = patient_id or _first_attributed_patient()
+    with httpx.Client(timeout=120) as http:
+        print("1. Authenticating with a signed JWT (private_key_jwt)")
+        auth = Auth(http, PA_SCOPE).headers()
+
+        print(f"2. Coverage check (CDS Hooks order-sign) for Patient/{patient_id}: MRI of the brain, physical therapy")
+        orders = [{"resource": {"resourceType": "ServiceRequest", "status": "draft", "intent": "order",
+                                "code": {"coding": [{"system": SERVICE_SYSTEM, "code": c}]}}}
+                  for c in ("MRI-BRAIN", "PHYSICAL-THERAPY")]
+        r = http.post(f"{INTERNAL_ROOT}/cds-services/prior-auth-check", headers=auth, json={
+            "hook": "order-sign", "hookInstance": str(uuid.uuid4()),
+            "context": {"patientId": patient_id, "draftOrders": {"resourceType": "Bundle", "entry": orders}}})
+        cards = r.raise_for_status().json()["cards"]
+        if not cards:
+            sys.exit("   No answer: this patient is not on our attribution list.")
+        for card in cards:
+            print(f"   [{card['indicator']}] {card['summary']}")
+        questionnaire_url = next(c["links"][0]["url"] for c in cards if c.get("links"))
+
+        print(f"3. Documentation requirements: {questionnaire_url}")
+        for item in http.get(internal(questionnaire_url), headers=auth).raise_for_status().json()["item"]:
+            print(f"   - {item['text']} ({item['type']})")
+
+        print("4. Request MRI with no documentation")
+        pended_id = _submit(http, auth, patient_id, "MRI-BRAIN", None)
+        print("5. Request MRI: symptoms for 2 weeks, no conservative therapy")
+        _submit(http, auth, patient_id, "MRI-BRAIN", {"symptom-weeks": 2, "conservative-therapy": False}, questionnaire_url)
+        print("6. Request MRI: symptoms for 8 weeks, conservative therapy tried")
+        _submit(http, auth, patient_id, "MRI-BRAIN", {"symptom-weeks": 8, "conservative-therapy": True}, questionnaire_url)
+
+        print(f"7. The pended request is {pended_id}. A reviewer at the payer decides it with:")
+        print(f"     docker compose exec gateway python review_prior_auth.py approve {pended_id}")
+        print("   then check the answer with:")
+        print(f"     docker compose --profile tools run --rm provider-client inquire {pended_id}")
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command == "keygen":
         keygen()
+    elif command == "prior-auth":
+        prior_auth(sys.argv[2] if len(sys.argv) > 2 else "")
+    elif command == "inquire" and len(sys.argv) > 2:
+        inquire(sys.argv[2])
     elif command == "export":
         export(sys.argv[2] if len(sys.argv) > 2 else "")
     else:

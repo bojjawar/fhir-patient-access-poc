@@ -5,7 +5,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import auth, fhir_proxy
+from . import auth, fhir_proxy, prior_auth
 from .audit import AuditLog
 from .bulk import ExportJobs
 from .p2p import P2PPages
@@ -40,6 +40,7 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
                 "smart_configuration": settings.fhir_base + "/.well-known/smart-configuration"}
 
     app.include_router(auth.router)
+    app.include_router(prior_auth.router)      # /cds-services (CDS Hooks)
     app.include_router(fhir_proxy.router)
     return app
 # Run with: uvicorn app.main:create_app --factory

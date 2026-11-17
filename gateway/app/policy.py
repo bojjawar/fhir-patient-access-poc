@@ -15,6 +15,9 @@ COMPARTMENT_FIELDS = {
     "CarePlan": "subject",
     "CareTeam": "subject",
     "Claim": "patient",
+    # Phase 4: the payer's answer to a prior authorization request. Members see
+    # the status and any denial reason through the Patient Access API.
+    "ClaimResponse": "patient",
     "Condition": "subject",
     # Phase 3: a member can see their own data-sharing consents (who they opted in for).
     "Consent": "patient",
@@ -355,6 +358,16 @@ _FINANCIAL_ITEM = {"adjudication", "net", "unitPrice", "factor"}
 
 def redact_financials(resource: dict) -> dict:
     """Return a copy of a claim/EOB without amounts. Other resources come back unchanged."""
+    if resource.get("resourceType") == "ClaimResponse":
+        # A prior authorization decision. Its item adjudication holds the review
+        # action (approved/denied/pended), so keep that and drop only money.
+        out = {k: v for k, v in resource.items() if k not in ("total", "payment")}
+        for key in ("item", "addItem"):
+            if isinstance(out.get(key), list):
+                out[key] = [{**i, "adjudication": [{k: v for k, v in a.items() if k not in ("amount", "value")}
+                                                   for a in i.get("adjudication") or [] if isinstance(a, dict)]}
+                            for i in out[key] if isinstance(i, dict)]
+        return out
     if resource.get("resourceType") not in FINANCIAL_TYPES:
         return resource
 
@@ -566,3 +579,125 @@ def filter_payer_bundle(bundle: dict, patient_id: str):
     if "entry" in bundle:
         bundle["entry"] = kept
     return bundle, dropped
+
+
+# ================================================================ Prior Authorization API
+#
+# Phase 4. A provider's backend asks the payer, before treating a member:
+#
+#   1. POST /cds-services/prior-auth-check   "does this order need prior authorization?"
+#   2. GET  /fhir/Questionnaire/{id}         "what documentation do you need?"
+#   3. POST /fhir/Claim/$submit              "here is the request" -> approved / denied / pended
+#   4. POST /fhir/Claim/$inquire             "what happened to my pended request?"
+#
+# Who may ask is decided here. How a request is decided is in pa_rules.py.
+# The access rule is the Phase 2 one again: a provider acts only for members
+# attributed to it, and sees only the requests it submitted itself.
+
+PA_OPERATIONS = {"$submit": "submit", "$inquire": "inquire"}
+MAX_PA_ITEMS = 1          # POC: one requested service per prior authorization
+
+
+def is_prior_auth_path(path: str) -> bool:
+    """True for the /fhir paths that belong to the Prior Authorization API."""
+    parts = [p for p in path.split("/") if p]
+    return len(parts) == 2 and ((parts[0] == "Claim" and parts[1] in PA_OPERATIONS) or parts[0] == "Questionnaire")
+
+
+def plan_prior_auth_request(method: str, path: str, params: list, scope: str) -> str:
+    """'submit', 'inquire' or 'questionnaire' for a provider's system token, or refuse."""
+    parts = [p for p in path.split("/") if p]
+    if not is_prior_auth_path(path):
+        raise PolicyError(403, "Not a prior authorization request")
+    if params:
+        raise PolicyError(400, "Prior authorization requests take no URL parameters")
+
+    if parts[0] == "Questionnaire":
+        if method != "GET":
+            raise PolicyError(405, "Questionnaires are read-only")
+        if not system_scope_allows(scope, "Questionnaire", "r"):
+            raise PolicyError(403, "Token scope does not allow reading Questionnaire")
+        if not _ID_RE.match(parts[1]):
+            raise PolicyError(404, "Resource not found")
+        return "questionnaire"
+
+    # $submit and $inquire are operations and are POST by definition.
+    if method != "POST":
+        raise PolicyError(405, f"Claim/{parts[1]} must be a POST")
+    if parts[1] == "$submit":
+        # Submitting creates a record, so reading scopes are not enough: the client
+        # must have been granted create on Claim explicitly.
+        if not system_scope_allows(scope, "Claim", "c"):
+            raise PolicyError(403, "Submitting a prior authorization requires the scope system/Claim.c")
+        return "submit"
+    if not system_scope_allows(scope, "ClaimResponse", "r"):
+        raise PolicyError(403, "Token scope does not allow reading ClaimResponse")
+    return "inquire"
+
+
+def _bundle_resources(bundle: dict, resource_type: str) -> list:
+    if not isinstance(bundle, dict) or bundle.get("resourceType") != "Bundle":
+        raise PolicyError(400, "Send a FHIR Bundle")
+    return [e["resource"] for e in bundle.get("entry") or []
+            if isinstance(e, dict) and isinstance(e.get("resource"), dict)
+            and e["resource"].get("resourceType") == resource_type]
+
+
+def parse_preauth_bundle(bundle: dict):
+    """(claim, questionnaire_response or None, patient_id) from a $submit Bundle, or refuse."""
+    claims = _bundle_resources(bundle, "Claim")
+    if len(claims) != 1:
+        raise PolicyError(400, "The Bundle must contain exactly one Claim")
+    claim = claims[0]
+    if claim.get("use") != "preauthorization":
+        raise PolicyError(400, "Claim.use must be 'preauthorization'")
+    patient_id = owning_patient(claim)
+    if not patient_id or not _ID_RE.match(patient_id):
+        raise PolicyError(400, "Claim.patient must reference a Patient")
+    items = [i for i in claim.get("item") or [] if isinstance(i, dict)]
+    if len(items) != MAX_PA_ITEMS or not isinstance(items[0].get("productOrService"), dict):
+        raise PolicyError(400, "The Claim must have exactly one item with a productOrService code")
+    responses = _bundle_resources(bundle, "QuestionnaireResponse")
+    if len(responses) > 1:
+        raise PolicyError(400, "Send at most one QuestionnaireResponse")
+    return claim, (responses[0] if responses else None), patient_id
+
+
+def parse_inquiry_bundle(bundle: dict) -> str:
+    """The id of the prior authorization a $inquire Bundle asks about, or refuse."""
+    claims = _bundle_resources(bundle, "Claim")
+    ids = [str(i.get("value", "")) for c in claims for i in c.get("identifier") or [] if isinstance(i, dict)]
+    if len(claims) != 1 or len(ids) != 1 or not _ID_RE.match(ids[0]):
+        raise PolicyError(400, "Send one Claim with one identifier: the id of the prior authorization")
+    return ids[0]
+
+
+def stored_preauth_claim(claim: dict, claim_id: str, patient_id: str, provider: dict, insurer: dict,
+                         created: str) -> dict:
+    """The prior authorization request we keep on file.
+
+    Rebuilt from the fields we checked. Two things are never taken from the
+    caller: `provider` is the organisation the token belongs to, and `insurer` is us.
+    """
+    item = (claim.get("item") or [{}])[0]
+    return {
+        "resourceType": "Claim", "id": claim_id, "status": "active", "use": "preauthorization",
+        "type": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/claim-type", "code": "professional"}]},
+        "patient": {"reference": f"Patient/{patient_id}"},
+        "created": created,
+        "provider": {"identifier": provider},
+        "insurer": {"identifier": insurer},
+        # "stat" = expedited (decision due in 72 hours); anything else is a standard request.
+        "priority": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/processpriority",
+                                 "code": "stat" if "stat" in _codes(claim.get("priority")) else "normal"}]},
+        "item": [{"sequence": 1, "productOrService": {
+            "coding": [{k: c[k] for k in ("system", "code", "display") if isinstance(c.get(k), str)}
+                       for c in item["productOrService"].get("coding") or [] if isinstance(c, dict)]}}],
+    }
+
+
+def owns_prior_auth(claim: dict, provider: dict) -> bool:
+    """True if this stored Claim is a prior authorization submitted by this provider."""
+    ident = (claim.get("provider") or {}).get("identifier") or {}
+    return (claim.get("resourceType") == "Claim" and claim.get("use") == "preauthorization"
+            and bool(provider.get("value")) and (ident.get("system"), ident.get("value")) == (provider.get("system"), provider.get("value")))

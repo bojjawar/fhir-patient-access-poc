@@ -11,6 +11,7 @@ A working proof of concept for the **CMS-0057-F Patient Access API**: a health p
 - **Demo member app:** a third-party "health wallet" app that connects to the payer and shows the member's claims and conditions.
 - **Provider Access API (Phase 2):** a provider's backend system authenticates with a signed JWT (**SMART Backend Services**, `client_credentials` + `private_key_jwt`) and bulk-exports the members attributed to it with `Group/{id}/$export` (FHIR Bulk Data, NDJSON).
 - **Payer-to-Payer API (Phase 3):** a member's new health plan finds the member with `$member-match` and receives their history, authorised only by the member's opt-in, which is stored as a FHIR `Consent` and re-checked on every request.
+- **Prior Authorization API (Phase 4):** a provider checks whether a service needs prior authorization, reads the documentation requirements, submits the request and gets an answer: approved, denied with a specific reason, or pended for a reviewer. The member sees every decision in the member app.
 
 ## Architecture (C4 container view)
 
@@ -20,6 +21,7 @@ flowchart TB
     app -->|SMART auth + FHIR calls| gw
     prov[Provider backend<br/>provider-client] -->|signed JWT + bulk export| gw
     newpayer[New payer backend<br/>payer-client] -->|signed JWT + member-match + consent| gw
+    prov -->|prior authorization: check, submit, inquire| gw
     subgraph platform[Payer FHIR platform]
         gw[SMART gateway :8000<br/>auth server · policy · audit]
         hapi[(HAPI FHIR R4 :8080)]
@@ -120,6 +122,43 @@ docker compose exec gateway python p2p_consents.py withdraw <consent-id>
 
 The data lands in `./data/payer/received`.
 
+## Prior Authorization API (Phase 4)
+
+Before certain services, a provider must get the payer's approval. CMS-0057-F requires payers to offer this as an API, to decide within 72 hours (expedited) or 7 calendar days (standard), and to give a specific reason for any denial. The steps follow the three Da Vinci guides, using the same provider client and token as Phase 2.
+
+| Step | Guide | Endpoint | What it answers |
+|---|---|---|---|
+| Check | CRD (CDS Hooks) | `POST /cds-services/prior-auth-check` | Does this order need prior authorization? |
+| Document | DTR | `GET /fhir/Questionnaire/{id}` | What documentation does the payer want? |
+| Submit | PAS | `POST /fhir/Claim/$submit` | The request, answered at once: approved, denied or pended |
+| Inquire | PAS | `POST /fhir/Claim/$inquire` | The current answer to an earlier request |
+
+How a request is decided (`gateway/app/pa_rules.py`):
+
+- **Approved** when the service needs no prior authorization, or when every medical-necessity criterion is met. The answer carries a reference number and a validity period.
+- **Denied** when the documentation is complete but a criterion fails. The answer names each failed criterion.
+- **Pended** when documentation is missing, or when there is no automated rule for the service. A reviewer at the payer then decides it.
+
+The request (`Claim`) and the answer (`ClaimResponse`) are stored against the member, so the member sees them through the Patient Access API, and they are included in provider bulk exports and payer-to-payer exchange.
+
+Run it (after the attribution Group and the provider key exist, see Phase 2):
+
+```bash
+# 1. The provider checks coverage, reads the requirements, and sends three requests
+#    for the same patient: one pended, one denied, one approved
+docker compose --profile tools run --rm provider-client prior-auth
+
+# 2. The payer's reviewer lists requests and decides the pended one
+docker compose exec gateway python review_prior_auth.py list
+docker compose exec gateway python review_prior_auth.py approve <request-id>
+docker compose exec gateway python review_prior_auth.py deny <request-id> "specific reason"
+
+# 3. The provider asks for the current answer
+docker compose --profile tools run --rm provider-client inquire <request-id>
+```
+
+Then sign in to the member app as that patient to see the decisions.
+
 ## Screenshots
 
 Taken from the stack running locally with 30 synthetic Synthea members loaded.
@@ -143,6 +182,10 @@ Taken from the stack running locally with 30 synthetic Synthea members loaded.
 **5. Usage metrics from the audit log** (`/admin/metrics`, response shown pretty-printed).
 
 ![Usage metrics](docs/screenshots/05-usage-metrics.png)
+
+**6. Prior authorizations, as the member sees them:** pended, denied with the reason, and approved with a reference number.
+
+![Member prior authorizations](docs/screenshots/06-member-prior-authorizations.png)
 
 ## Try the API by hand
 
@@ -169,7 +212,7 @@ curl -s -H "X-Admin-Key: change-me" http://localhost:8000/admin/metrics | jq
 
 ## Tests
 
-The gateway has 80 tests. They cover the full login flow, PKCE, code reuse, refresh rotation, scope limits, cross-member access attempts and the response filter. For the Provider Access API: client assertion checks, replay, scope limits, the export flow, the per-line cohort filter and cross-provider access attempts. For Payer-to-Payer: every consent check, member matching, consent withdrawal and expiry, cost redaction, and that member, provider and payer tokens can't do each other's jobs. They run against a fake HAPI, so Docker isn't needed:
+The gateway has 107 tests. They cover the full login flow, PKCE, code reuse, refresh rotation, scope limits, cross-member access attempts and the response filter. For the Provider Access API: client assertion checks, replay, scope limits, the export flow, the per-line cohort filter and cross-provider access attempts. For Payer-to-Payer: every consent check, member matching, consent withdrawal and expiry, cost redaction, and that member, provider and payer tokens can't do each other's jobs. For Prior Authorization: every decision outcome, the coverage check, attribution limits, request ownership, and that no other write was opened. They run against a fake HAPI, so Docker isn't needed:
 
 ```bash
 cd gateway
@@ -181,7 +224,7 @@ python -m pytest -q
 
 All rules are in `gateway/app/policy.py`:
 
-1. **Read-only:** anything other than GET returns 405. The single exception is `POST Patient/$member-match` from a registered payer client (rule 12).
+1. **Read-only:** anything other than GET returns 405. The exceptions are three named operations, each limited to one kind of client: `POST Patient/$member-match` for payer clients (rule 12), and `POST Claim/$submit` and `POST Claim/$inquire` for provider clients (rule 17).
 2. **Pinned searches:** the client can't set `patient`, `subject`, `beneficiary` or `_id`. The gateway sets them from the token's `patient` claim.
 3. **Reads of another member's resources return 404,** so a client can't confirm that another member exists.
 4. **`_has` and `_revinclude` are refused,** because they can pull in other members' data.
@@ -204,6 +247,14 @@ Payer-to-Payer (rules in `policy.py`, flow in `p2p.py`):
 15. **No consent, unknown member, expired and withdrawn all return the same 404.**
 16. **No cost amounts leave for other organisations.** Claims and EOBs sent to payers and providers have totals, payments, prices and adjudication removed.
 
+Prior Authorization (access rules in `policy.py`, decisions in `pa_rules.py`, flow in `prior_auth.py`):
+
+17. **Two more named operations, nothing else.** `Claim/$submit` and `Claim/$inquire` are POSTs for provider clients only. Submitting needs the scope `system/Claim.c` explicitly; read scopes are not enough. Plain creates, updates and deletes are still 405.
+18. **Only for attributed members.** A provider can check coverage or request authorization only for a member on its attribution list. "Not your member" and "no such member" get the identical answer.
+19. **The stored request is rebuilt.** The provider on record comes from the token, the insurer is always us, and only validated fields are kept.
+20. **A provider sees only its own requests.** Another provider's request, an ordinary claim and a made-up id are all 404.
+21. **A denial always states its specific reason,** whether it comes from the rules or from a reviewer.
+
 ## POC shortcuts (deliberate)
 
 - Member sign-in is mocked: pick a Synthea member and use the demo password. A real payer uses its member identity provider and identity proofing.
@@ -216,10 +267,13 @@ Payer-to-Payer (rules in `policy.py`, flow in `p2p.py`):
 - Payer-to-Payer trust is the same signed-JWT registration as for providers. Real payers use mutual TLS and UDAP with a trust framework. The consent is modelled on the Da Vinci HRex consent profile but is not validated against it, and nothing checks that the member really signed it.
 - Payer-to-Payer returns the whole record. The CMS rule limits it to five years of data and adds prior authorisations, which this POC does not have. Sensitive-data segmentation (the "regular" versus "sensitive" consent policy) is not implemented: both are treated alike.
 - The demo new payer reads its "enrollment record" for the member straight from the unsecured HAPI port. A real payer has its own enrollment data.
+- Prior authorization uses three hand-written rules and a made-up service code system (real orders use licensed CPT/HCPCS codes). Responses are shaped like Da Vinci PAS but not validated against it, and nothing is translated to the X12 278 transaction that PAS maps to.
+- The coverage check is a minimal CDS Hooks `order-sign` service authenticated with the provider's system token. Real CRD has its own JWT-based trust between EHR and payer, more hooks, and structured "coverage information" in the response. DTR here is only "fetch the Questionnaire": no pre-population from the EHR and no CQL.
+- One service per request, no attachments, no updates or cancellations of a request. Decision deadlines are recorded in the audit log but nothing enforces or alerts on them. The reviewer is a script.
 
 ## Roadmap
 
 - **Phase 2 (done):** Provider Access API with SMART Backend Services (`client_credentials` + signed JWT) and a bulk `$export` of attributed members. Still open: member opt-out, and a real attribution process.
 - **Phase 3 (done):** Payer-to-Payer exchange, with member opt-in stored as FHIR `Consent`. Still open: five-year limit, sensitive-data segmentation, UDAP/mTLS trust.
-- **Phase 4:** Prior authorization (Da Vinci CRD / DTR / PAS).
+- **Phase 4 (done):** Prior authorization (Da Vinci CRD / DTR / PAS), in simplified form. Still open: PAS/X12 conformance, real CRD trust, DTR pre-population, deadline tracking, public metrics reporting.
 - **AWS deployment:** ECS Fargate or EC2, RDS Postgres, API Gateway or ALB, and Cognito as the member IdP.

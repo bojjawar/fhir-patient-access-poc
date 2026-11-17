@@ -29,7 +29,7 @@ SESSIONS: dict[str, dict] = {}
 
 STYLE = """<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 16px;color:#222}
 table{border-collapse:collapse;width:100%;margin:8px 0 28px}th,td{border-bottom:1px solid #e5e5e5;padding:6px 8px;text-align:left;font-size:14px}
-th{background:#f6f6f6}a.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#0F6E56;color:#fff;text-decoration:none}
+th{background:#f6f6f6}td:first-child,td:nth-last-child(-n+2){white-space:nowrap}a.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#0F6E56;color:#fff;text-decoration:none}
 .muted{color:#666;font-size:13px}code{background:#f3f3f3;padding:1px 4px;border-radius:4px}</style>"""
 
 
@@ -147,6 +147,23 @@ async def claims(request: Request):
         "_count": "50", "_sort": "-created", "_include": "ExplanationOfBenefit:provider"})
     conds = await fhir_get(at, "Condition", {"_count": "50"})
 
+    # Prior authorizations (Phase 4): the payer's decisions, with the request each one answers.
+    auths = await fhir_get(at, "ClaimResponse", {
+        "use": "preauthorization", "_count": "50", "_sort": "-created", "_include": "ClaimResponse:request"})
+    auth_entries = [e["resource"] for e in auths.get("entry") or []]
+    requests = {f"Claim/{r.get('id')}": r for r in auth_entries if r.get("resourceType") == "Claim"}
+    arow = ""
+    for r in auth_entries:
+        if r.get("resourceType") != "ClaimResponse":
+            continue
+        request_claim = requests.get((r.get("request") or {}).get("reference", ""), {})
+        service = (((request_claim.get("item") or [{}])[0].get("productOrService") or {}).get("coding") or [{}])[0]
+        arow += (f"<tr><td>{html.escape((r.get('created') or '')[:10])}</td>"
+                 f"<td>{html.escape(service.get('display') or service.get('code', ''))}</td>"
+                 f"<td>{html.escape(r.get('disposition', ''))}</td>"
+                 f"<td>{html.escape(r.get('preAuthRef', ''))}</td>"
+                 f"<td>{html.escape((r.get('preAuthPeriod') or {}).get('end', ''))}</td></tr>")
+
     who = _human_name(patient)
     entries = [e["resource"] for e in eobs.get("entry") or []]
     practitioners = {f"Practitioner/{r.get('id')}": _human_name(r)
@@ -171,6 +188,8 @@ async def claims(request: Request):
     return page(f"""<h2>Hello, {html.escape(who.strip())}</h2>
 <p class="muted">Member ID (FHIR Patient): <code>{html.escape(pid)}</code> · Scopes granted: <code>{html.escape(tok.get('scope', ''))}</code>
 · <a href="/logout">Disconnect</a></p>
+<h3>Prior authorizations</h3>
+<table><tr><th>Requested</th><th>Service</th><th>Decision</th><th>Reference</th><th>Valid to</th></tr>{arow or '<tr><td colspan=5>None</td></tr>'}</table>
 <h3>Claims (ExplanationOfBenefit), most recent 50</h3>
 <table><tr><th>Service date</th><th>Claim type</th><th>Provider</th><th>Billed</th><th>Plan paid</th></tr>{rows or '<tr><td colspan=5>None</td></tr>'}</table>
 <h3>Conditions</h3>

@@ -3,8 +3,8 @@ import jwt
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, Response
 
-from . import bulk, p2p
-from .policy import PolicyError, filter_bundle, plan_request, resource_visible, rewrite_urls
+from . import bulk, p2p, prior_auth
+from .policy import PolicyError, is_prior_auth_path, filter_bundle, plan_request, resource_visible, rewrite_urls
 
 router = APIRouter()
 FHIR_JSON = "application/fhir+json"
@@ -75,6 +75,10 @@ async def _handle(request: Request, path: str):
         client = s.backend_clients.get(claims.get("client_id")) or {}
         if client.get("role") == "payer":
             return await p2p.handle(request, path, claims, client, log)
+        # A provider's token: the Prior Authorization paths go to prior_auth.py,
+        # everything else is treated as (and limited to) bulk export.
+        if client and is_prior_auth_path(path):
+            return await prior_auth.handle(request, path, claims, client, log)
         return await bulk.handle(request, path, claims, log)
 
     log.update(client_id=claims.get("client_id"), patient=patient, scope=scope)

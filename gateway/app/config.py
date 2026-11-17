@@ -16,15 +16,20 @@ DEFAULT_CLIENTS = {
 #           "payer" (Phase 3: $member-match and consent-gated member data)
 #   scopes: the most this client may ever be granted
 #   groups: (provider) ids of the attribution Group(s) it may export
-#   organization: (payer) how member consents identify this payer as recipient
+#   organization: the client's organisation identifier. For a payer, how member
+#           consents name it as recipient; for a provider, who a prior
+#           authorization request is recorded as coming from.
 NPI = "http://hl7.org/fhir/sid/us-npi"
 DEFAULT_BACKEND_CLIENTS = {
     "provider-demo": {
         "name": "Demo provider group practice",
         "role": "provider",
         "jwks_path": "/data/provider/provider-demo.jwks.json",
-        "scopes": ["system/*.read"],
+        # system/Claim.c is needed to submit a prior authorization request (Phase 4).
+        "scopes": ["system/*.read", "system/Claim.c"],
         "groups": ["attributed-provider-demo"],
+        # Stamped on every prior authorization this provider submits.
+        "organization": {"system": NPI, "value": "1777777776"},
     },
     "payer-demo": {
         "name": "Demo new health plan",
