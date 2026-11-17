@@ -59,6 +59,16 @@ class Settings:
             # System tokens are short-lived on purpose: there is no refresh token,
             # the client just signs a new assertion.
             "system_token_ttl": int(os.getenv("SYSTEM_TOKEN_TTL", "300")),
+            # Phase 5: the signing key can come from a secret (AWS) instead of a file.
+            "signing_key_pem": os.getenv("SIGNING_KEY_PEM", ""),
+            # How members sign in:
+            #   demo    - pick a Synthea member and type DEMO_PASSWORD (local only)
+            #   cognito - a real identity provider (Amazon Cognito); the demo password is switched off
+            "login_mode": os.getenv("LOGIN_MODE", "demo"),
+            "cognito_domain": os.getenv("COGNITO_DOMAIN", ""),        # https://<prefix>.auth.<region>.amazoncognito.com
+            "cognito_issuer": os.getenv("COGNITO_ISSUER", ""),        # https://cognito-idp.<region>.amazonaws.com/<pool id>
+            "cognito_client_id": os.getenv("COGNITO_CLIENT_ID", ""),
+            "cognito_client_secret": os.getenv("COGNITO_CLIENT_SECRET", ""),
         }
         env.update(overrides)
         self.public_base_url = env["public_base_url"].rstrip("/")
@@ -72,6 +82,20 @@ class Settings:
         self.backend_clients = env["backend_clients"]
         self.organization = env["organization"]
         self.system_token_ttl = env["system_token_ttl"]
+        self.signing_key_pem = env["signing_key_pem"]
+        self.login_mode = env["login_mode"]
+        self.cognito_domain = env["cognito_domain"].rstrip("/")
+        self.cognito_issuer = env["cognito_issuer"].rstrip("/")
+        self.cognito_client_id = env["cognito_client_id"]
+        self.cognito_client_secret = env["cognito_client_secret"]
+
+        # Fail closed: refuse to start half-configured rather than fall back to the demo login.
+        if self.login_mode not in ("demo", "cognito"):
+            raise ValueError(f"LOGIN_MODE must be 'demo' or 'cognito', not {self.login_mode!r}")
+        if self.login_mode == "cognito" and not all((self.cognito_domain, self.cognito_issuer,
+                                                     self.cognito_client_id, self.cognito_client_secret)):
+            raise ValueError("LOGIN_MODE=cognito needs COGNITO_DOMAIN, COGNITO_ISSUER, "
+                             "COGNITO_CLIENT_ID and COGNITO_CLIENT_SECRET")
 
     @property
     def fhir_base(self) -> str:

@@ -12,6 +12,7 @@ A working proof of concept for the **CMS-0057-F Patient Access API**: a health p
 - **Provider Access API (Phase 2):** a provider's backend system authenticates with a signed JWT (**SMART Backend Services**, `client_credentials` + `private_key_jwt`) and bulk-exports the members attributed to it with `Group/{id}/$export` (FHIR Bulk Data, NDJSON).
 - **Payer-to-Payer API (Phase 3):** a member's new health plan finds the member with `$member-match` and receives their history, authorised only by the member's opt-in, which is stored as a FHIR `Consent` and re-checked on every request.
 - **Prior Authorization API (Phase 4):** a provider checks whether a service needs prior authorization, reads the documentation requirements, submits the request and gets an answer: approved, denied with a specific reason, or pended for a reviewer. The member sees every decision in the member app.
+- **AWS deployment (Phase 5):** Terraform for ECS Fargate, RDS, API Gateway and Cognito, with real member sign-in, HAPI kept private, secrets in Parameter Store, and one command to stop it when not demoing.
 
 ## Architecture (C4 container view)
 
@@ -159,6 +160,83 @@ docker compose --profile tools run --rm provider-client inquire <request-id>
 
 Then sign in to the member app as that patient to see the decisions.
 
+## Deploy to AWS (Phase 5)
+
+The same containers run on AWS, defined as Terraform in `deploy/aws`, with real member sign-in through Amazon Cognito.
+
+```mermaid
+flowchart LR
+    browser([Member's browser]) --> api
+    prov([Provider / payer backends]) --> api
+    api[API Gateway HTTP API<br/>HTTPS, throttled] -->|VPC link| gw[gateway<br/>Fargate]
+    api -->|VPC link| app[member-app<br/>Fargate]
+    browser -->|sign in| cognito[Cognito<br/>hosted sign-in]
+    gw -->|verify id_token| cognito
+    subgraph private[Private: no route from the internet]
+        hapi[HAPI FHIR<br/>Fargate] --> rds[(RDS Postgres)]
+    end
+    gw --> hapi
+```
+
+| Piece | AWS service | Why this choice |
+|---|---|---|
+| Front door | API Gateway HTTP API | Free HTTPS address, pay per request, throttled to protect the budget |
+| Containers | ECS Fargate | The same images as local, no servers to manage |
+| Database | RDS Postgres (`db.t4g.micro`) | Smallest instance, single AZ, no backups: synthetic data only |
+| Member sign-in | Cognito user pool | Replaces the demo password; accounts created by an administrator only |
+| Secrets | SSM Parameter Store | Database password, admin key, token-signing key and Cognito secret, injected at start |
+| Private DNS | Cloud Map | The gateway finds HAPI at `hapi.fhir-poc.internal` |
+
+**Cost.** About $2.50 a day while running (HAPI's container is most of it) and a few dollars a month while stopped (storage only). There is no NAT gateway and no load balancer, which are the usual fixed costs. Stop it whenever you are not demoing.
+
+**Before the first deploy** you need the AWS CLI and Terraform installed and the CLI signed in (`aws login`, `aws configure sso` or `aws configure`; `manage.py` passes the CLI's sign-in on to Terraform and keeps it fresh), plus the local setup from "Run it": the Synthea data in `./data`, and `keygen` run for `provider-client` and `payer-client` so their public keys can be registered.
+
+```bash
+# 1. Check tools, sign-in and local files
+python deploy/aws/manage.py check
+
+# 2. See what would be created (changes nothing)
+python deploy/aws/manage.py plan
+
+# 3. Build and push the images, then create everything (Terraform shows the plan and asks first)
+python deploy/aws/manage.py up
+
+# 4. Load the Synthea members into the cloud HAPI (first time only). Prints the cloud patient ids.
+python deploy/aws/manage.py load-data
+
+# 5. Give one member a sign-in. Cognito emails a temporary password; you choose your own on first sign-in.
+python deploy/aws/manage.py add-member <cloud-patient-id> <your-email>
+
+# 6. URLs and what is running
+python deploy/aws/manage.py status
+```
+
+Then open the member app URL from `status`, connect, and sign in at Cognito.
+
+Day to day:
+
+```bash
+python deploy/aws/manage.py stop     # containers to zero, database stopped
+python deploy/aws/manage.py start    # back up; HAPI needs 2-3 minutes
+python deploy/aws/manage.py down     # delete everything in AWS
+```
+
+AWS restarts a stopped database by itself after 7 days, so for a longer break use `down` and run `up` and `load-data` again later.
+
+To run the demo backends against the cloud, point them at its address. The payer client keeps reading its "enrollment record" from the local HAPI, which works because the cloud was loaded from the same files:
+
+```bash
+docker compose --profile tools run --rm -e FHIR_BASE_PUBLIC=<url>/fhir -e FHIR_BASE_INTERNAL=<url>/fhir provider-client export
+```
+
+**What changes in the cloud, and why:**
+
+- **Sign-in is real.** `LOGIN_MODE=cognito` switches the demo password off completely. The gateway sends the member to Cognito, checks the returned `id_token` (signature, issuer, audience, expiry, nonce) and links the account to a FHIR Patient through the attribute `custom:fhir_patient`, which only an administrator can set. Then the member sees the same consent screen, and the SMART flow carries on unchanged (`gateway/app/idp.py`).
+- **HAPI is private.** Locally it is open on port 8080 for convenience. In AWS only the gateway and the loader can reach it, and the database only accepts HAPI.
+- **The signing key is a secret,** not a file, so restarts and new containers keep signing with the same key.
+- **The audit log** goes to CloudWatch Logs (`/ecs/fhir-poc`), kept 7 days. The file copy inside the container, which `/admin/metrics` reads, is lost when the container stops.
+- **Limits:** API Gateway allows 30 seconds per request and 10 MB per response. Bulk export of the 10 demo members fits; a real payer would hand out S3 links instead.
+
 ## Screenshots
 
 Taken from the stack running locally with 30 synthetic Synthea members loaded.
@@ -212,7 +290,7 @@ curl -s -H "X-Admin-Key: change-me" http://localhost:8000/admin/metrics | jq
 
 ## Tests
 
-The gateway has 107 tests. They cover the full login flow, PKCE, code reuse, refresh rotation, scope limits, cross-member access attempts and the response filter. For the Provider Access API: client assertion checks, replay, scope limits, the export flow, the per-line cohort filter and cross-provider access attempts. For Payer-to-Payer: every consent check, member matching, consent withdrawal and expiry, cost redaction, and that member, provider and payer tokens can't do each other's jobs. For Prior Authorization: every decision outcome, the coverage check, attribution limits, request ownership, and that no other write was opened. They run against a fake HAPI, so Docker isn't needed:
+The gateway has 126 tests. They cover the full login flow, PKCE, code reuse, refresh rotation, scope limits, cross-member access attempts and the response filter. For the Provider Access API: client assertion checks, replay, scope limits, the export flow, the per-line cohort filter and cross-provider access attempts. For Payer-to-Payer: every consent check, member matching, consent withdrawal and expiry, cost redaction, and that member, provider and payer tokens can't do each other's jobs. For Prior Authorization: every decision outcome, the coverage check, attribution limits, request ownership, and that no other write was opened. For Cognito sign-in: every way an `id_token` can be wrong, sign-in state replay and expiry, the browser binding, and that the demo password is off. They run against a fake HAPI (and a fake Cognito), so Docker isn't needed:
 
 ```bash
 cd gateway
@@ -255,9 +333,16 @@ Prior Authorization (access rules in `policy.py`, decisions in `pa_rules.py`, fl
 20. **A provider sees only its own requests.** Another provider's request, an ordinary claim and a made-up id are all 404.
 21. **A denial always states its specific reason,** whether it comes from the rules or from a reviewer.
 
+Member sign-in on AWS (`idp.py`, Terraform in `deploy/aws`):
+
+22. **No demo password in the cloud.** With `LOGIN_MODE=cognito` the password form returns 404, and the gateway refuses to start if Cognito is only half configured.
+23. **The `id_token` is checked in full:** signature against Cognito's published keys, issuer, audience, expiry, `token_use=id`, and the nonce of this sign-in. The sign-in state is single use, expires after 10 minutes and must be finished in the browser that started it (an HttpOnly cookie).
+24. **The account-to-member link can only be set by an administrator.** The member is whoever `custom:fhir_patient` names, the app client can read that attribute but not write it, and the Patient must exist.
+
 ## POC shortcuts (deliberate)
 
-- Member sign-in is mocked: pick a Synthea member and use the demo password. A real payer uses its member identity provider and identity proofing.
+- Locally, member sign-in is mocked: pick a Synthea member and use the demo password. On AWS it is Cognito, but accounts are linked to members by an administrator; a real payer adds identity proofing before linking.
+- The AWS deployment is sized for a demo: one task per service, single-AZ database without backups, no WAF, Terraform state kept locally (it contains secrets and is git-ignored; a team would use an encrypted S3 backend), and the API Gateway address rather than a custom domain.
 - Auth codes and refresh tokens are kept in memory, so they're lost on restart. The signing key persists in a Docker volume.
 - HAPI is exposed on `:8080` without auth so you can load and inspect data. Never do this outside a laptop.
 - No CARIN Blue Button or PDex profile validation yet. Synthea's EOBs are close to CARIN but not conformant.
@@ -276,4 +361,4 @@ Prior Authorization (access rules in `policy.py`, decisions in `pa_rules.py`, fl
 - **Phase 2 (done):** Provider Access API with SMART Backend Services (`client_credentials` + signed JWT) and a bulk `$export` of attributed members. Still open: member opt-out, and a real attribution process.
 - **Phase 3 (done):** Payer-to-Payer exchange, with member opt-in stored as FHIR `Consent`. Still open: five-year limit, sensitive-data segmentation, UDAP/mTLS trust.
 - **Phase 4 (done):** Prior authorization (Da Vinci CRD / DTR / PAS), in simplified form. Still open: PAS/X12 conformance, real CRD trust, DTR pre-population, deadline tracking, public metrics reporting.
-- **AWS deployment:** ECS Fargate or EC2, RDS Postgres, API Gateway or ALB, and Cognito as the member IdP.
+- **Phase 5 (AWS deployment):** Terraform for ECS Fargate, RDS Postgres, API Gateway and Cognito, plus `manage.py` to deploy, stop and remove it. Still open: custom domain, WAF, Multi-AZ and backups, S3 links for large exports, a remote Terraform state.

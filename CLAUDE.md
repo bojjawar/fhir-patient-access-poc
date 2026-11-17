@@ -12,15 +12,17 @@ A POC of a payer **Patient Access API** (CMS-0057-F) with **SMART on FHIR** auth
   - `app/p2p.py`: Payer-to-Payer API (Phase 3). Handles system tokens of clients with role `payer`: `POST Patient/$member-match` and consent-gated `Patient/{id}/$everything` with paging.
   - `app/prior_auth.py`: Prior Authorization API (Phase 4), for provider clients: CDS Hooks `/cds-services/prior-auth-check`, `GET Questionnaire/{id}`, `POST Claim/$submit`, `POST Claim/$inquire`.
   - `app/pa_rules.py`: prior authorization **business** rules as pure functions and data: which services need it, the documentation Questionnaires, and how a request is decided. Not access control; that stays in `policy.py`.
+  - `app/idp.py`: member sign-in through Amazon Cognito (Phase 5, `LOGIN_MODE=cognito`): redirect to Cognito, `/auth/cognito/callback` (code exchange, `id_token` check, account-to-Patient link), consent screen, `/auth/consent`.
   - `app/audit.py`: JSON-lines audit log and `/admin/metrics` summary.
-  - `load_synthea.py`: posts Synthea bundles to HAPI (hospital and practitioner bundles first).
+  - `load_synthea.py`: posts Synthea bundles to HAPI (hospital and practitioner bundles first). `--wait` and `--skip-if-loaded` are used by the AWS loader task.
   - `create_attribution_group.py`: creates `Group/attributed-provider-demo` in HAPI (the demo provider's attribution list).
   - `p2p_consents.py`: lists or withdraws the Payer-to-Payer consents on file in HAPI.
   - `review_prior_auth.py`: the payer's reviewer. Lists prior authorizations and approves or denies pended ones.
-  - `tests/`: pytest against a fake HAPI (`httpx.MockTransport`). There are 107 tests and all must pass. `test_provider_access.py` covers Phase 2, `test_payer_to_payer.py` Phase 3, `test_prior_auth.py` Phase 4.
+  - `tests/`: pytest against a fake HAPI (`httpx.MockTransport`). There are 126 tests and all must pass. `test_provider_access.py` covers Phase 2, `test_payer_to_payer.py` Phase 3, `test_prior_auth.py` Phase 4, `test_cognito_login.py` Phase 5.
 - `member-app/`: a demo third-party app (FastAPI, server-side PKCE flow), on `:8501`.
 - `provider-client/`: a demo provider backend (CLI, compose profile `tools`). `keygen` makes its key pair; `export` gets a system token with `private_key_jwt` and runs a bulk export. `prior-auth [patient-id]` and `inquire <id>` run the Phase 4 flow.
 - `payer-client/`: a demo NEW payer backend (CLI, compose profile `tools`). `keygen`, then `request [n]` runs token, `$member-match` with a Consent, and `$everything`.
+- `deploy/aws/`: Phase 5. Terraform (`*.tf`) for VPC, RDS, ECS Fargate, Cloud Map, API Gateway, Cognito and SSM secrets; `loader.Dockerfile` (the local Synthea files in an image); `manage.py` (check, up, load-data, add-member, status, stop, start, down).
 - `synthea/`: Dockerfile that downloads the Synthea jar. Output goes to `./data/output/fhir`.
 - `docker-compose.yml`: db (Postgres 16), hapi (`:8080`), gateway (`:8000`), member-app (`:8501`), and synthea, provider-client and payer-client (profile `tools`).
 
@@ -41,6 +43,11 @@ docker compose exec gateway python p2p_consents.py list
 # Prior Authorization API (Phase 4)
 docker compose --profile tools run --rm provider-client prior-auth
 docker compose exec gateway python review_prior_auth.py list
+# AWS (Phase 5), from the repository root
+python deploy/aws/manage.py check
+python deploy/aws/manage.py up
+python deploy/aws/manage.py load-data
+python deploy/aws/manage.py stop
 ```
 
 ## Security invariants: do not break these
@@ -63,6 +70,9 @@ docker compose exec gateway python review_prior_auth.py list
 17. A provider may check coverage (CDS hook) or submit a request only for a member on its own attribution Group, read fresh from HAPI. "Not attributed" and "does not exist" return the identical answer (422 on submit, empty cards on the hook).
 18. The stored prior authorization `Claim` is rebuilt by `stored_preauth_claim`: `provider` comes from the token's client, `insurer` is us, and unvalidated fields are dropped. `$inquire` returns a `ClaimResponse` only if `owns_prior_auth` holds for the caller and the response matches the request's patient and id; everything else is **404**.
 19. A denial must carry its specific reason (`pa_rules.decide` and `review_prior_auth.py deny` both enforce it). Only pended requests can be decided by the reviewer.
+20. With `LOGIN_MODE=cognito` the demo password sign-in does not exist (`POST /auth/authorize` is 404), and `Settings` refuses to start with an unknown mode or incomplete Cognito settings. Never fall back to demo mode.
+21. A Cognito sign-in completes only if the state was issued by us, is unexpired (10 minutes), is used once, and comes back with the browser-binding cookie; and the `id_token` passes `verify_id_token` (signature from Cognito's JWKS, issuer, audience, expiry, `token_use=id`, nonce). The member is the Patient named by `custom:fhir_patient`, which must exist; the Cognito app client must never be given write access to that attribute. The consent screen is single use and browser-bound too.
+22. In AWS, HAPI and the database are never reachable from the internet: only the API Gateway VPC link reaches the gateway and member app, only the gateway and loader reach HAPI, only HAPI reaches RDS (`deploy/aws/network.tf`). Secrets live in SSM Parameter Store, never in task definitions, images or git.
 Add a test for every change to these rules.
 
 ## Gotchas
@@ -80,6 +90,13 @@ Add a test for every change to these rules.
 - The CDS Hooks endpoints live outside `/fhir` (`/cds-services`), so `prior_auth.py` verifies the bearer token itself there. `GET /cds-services` is public by design (CDS Hooks discovery).
 - `ClaimResponse` is in `COMPARTMENT_FIELDS`, so members read their own decisions, and it flows into bulk export and payer-to-payer automatically. Prior authorization `Claim`s sit beside Synthea's ordinary claims; `use == "preauthorization"` tells them apart.
 - A provider client needs `organization` in `backend_clients` to use prior authorization, and `system/Claim.c` in its registered `scopes`.
+- AWS: everything public goes through API Gateway at `https://<id>.execute-api.<region>.amazonaws.com`. New gateway paths need a route in `deploy/aws/api.tf`, or they fall through to the member app. Requests time out after 30 seconds and responses are capped at 10 MB.
+- AWS: backend clients are registered from the local JWKS files (`data/provider`, `data/payer`) at `terraform apply` time. Run `keygen` before `manage.py up`, or run `up` again afterwards.
+- AWS: the cloud HAPI is loaded from the same files in the same order, so ids have so far matched the local ones (Agnes is `Patient/1433` in both), but HAPI does not guarantee it. Always use the ids `load-data` prints with `add-member`.
+- AWS: the gateway's audit file lives in the container and is lost on restart; CloudWatch Logs (`/ecs/fhir-poc`, 7 days) has the lasting copy. `terraform.tfstate` contains secrets and is git-ignored.
+- AWS: a stopped RDS instance is restarted by AWS after 7 days. For long breaks use `manage.py down`.
+- AWS credentials: Terraform's AWS provider can't read an `aws login` session, and the credentials that session hands out last about 15 minutes. `manage.py` writes a `credential_process` profile to `deploy/aws/.terraform/aws-cli-bridge.config` (git-ignored, holds only a command) that calls `manage.py _creds`, so Terraform fetches fresh credentials from the CLI as needed. Never print, log or store the credentials. Windows runs `credential_process` via cmd.exe, so the paths in it must not be quoted (and must have no spaces).
+- AWS: `manage.py up --yes` passes `-auto-approve` to Terraform; use it only after the owner has approved the plan.
 - The gateway's own organisation identifier (`DEFAULT_ORGANIZATION` in `config.py`) and each payer client's `organization` must match the identifiers inside the consent, or `$member-match` returns 422.
 
 ## Next steps (owner's roadmap)
@@ -87,4 +104,4 @@ Add a test for every change to these rules.
 2. Done: Phase 2, Provider Access API (`client_credentials` + `private_key_jwt`, `system/*.read`, attribution `Group`, `Group/{id}/$export`). Still open: member opt-out of provider access, and attribution driven by claims instead of "first 10 members".
 3. Done: Phase 3, Payer-to-Payer (`$member-match`, opt-in as FHIR `Consent`, consent-gated `$everything`, cost redaction). Still open: five-year data limit, sensitive-data segmentation, UDAP/mTLS trust between payers.
 4. Done: Phase 4, Prior Authorization (CDS Hooks coverage check, Questionnaire, `Claim/$submit`, `Claim/$inquire`, reviewer script, member view). Still open: PAS/X12 conformance, real CRD trust, DTR pre-population, deadline tracking and public metrics.
-5. Deploy to AWS (ECS Fargate + RDS + Cognito) and keep costs low: stop it when not demoing.
+5. Done: Phase 5, AWS (Terraform in `deploy/aws` for ECS Fargate + RDS + API Gateway + Cognito), deployed to the owner's account in us-east-1 and checked with a provider bulk export through the cloud. Keep costs low: `manage.py stop` when not demoing. Still open: custom domain, WAF, Multi-AZ/backups, S3 links for large exports, remote Terraform state.

@@ -5,7 +5,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import auth, fhir_proxy, prior_auth
+from . import auth, fhir_proxy, idp, prior_auth
 from .audit import AuditLog
 from .bulk import ExportJobs
 from .p2p import P2PPages
@@ -22,7 +22,8 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
 
     app = FastAPI(title="Payer Patient Access API gateway (POC)", lifespan=lifespan)
     app.state.settings = settings
-    app.state.signer = auth.Signer(settings.key_path)
+    app.state.signer = auth.Signer(settings.key_path, settings.signing_key_pem)
+    app.state.idp_keys = {}      # Cognito's public signing keys, by kid (idp.py)
     app.state.store = auth.TokenStore()
     app.state.audit = AuditLog(settings.audit_path)
     app.state.exports = ExportJobs()
@@ -40,6 +41,7 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
                 "smart_configuration": settings.fhir_base + "/.well-known/smart-configuration"}
 
     app.include_router(auth.router)
+    app.include_router(idp.router)             # /auth/cognito/callback, /auth/consent (Phase 5)
     app.include_router(prior_auth.router)      # /cds-services (CDS Hooks)
     app.include_router(fhir_proxy.router)
     return app

@@ -36,8 +36,12 @@ ASSERTION_MAX_LIFETIME = 300            # an assertion may live 5 minutes at mos
 # ---------------------------------------------------------------- keys + tokens
 
 class Signer:
-    def __init__(self, key_path: str):
-        if os.path.exists(key_path):
+    def __init__(self, key_path: str, pem: str = ""):
+        if pem:
+            # Deployed (Phase 5): the key is injected from a secret, so every
+            # container and every restart signs with the same key.
+            self.private_key = serialization.load_pem_private_key(pem.encode(), password=None)
+        elif os.path.exists(key_path):
             with open(key_path, "rb") as f:
                 self.private_key = serialization.load_pem_private_key(f.read(), password=None)
         else:
@@ -66,6 +70,8 @@ class TokenStore:
         self.codes = {}
         self.refresh = {}
         self.seen_jti = {}      # (client_id, jti) -> expiry; stops assertion replay
+        self.logins = {}        # Cognito sign-ins in progress: state -> SMART request (idp.py)
+        self.consents = {}      # signed-in members at the consent screen: consent id -> details
 
 
 def pkce_challenge(verifier: str) -> str:
@@ -131,8 +137,26 @@ button{padding:10px 18px;font-size:15px;border-radius:8px;border:1px solid #534A
 button.secondary{background:#fff;color:#534AB7}code{background:#f3f3f3;padding:1px 4px;border-radius:4px}.err{color:#a32d2d}</style>"""
 
 
-def _page(title: str, body: str) -> HTMLResponse:
-    return HTMLResponse(f"<!doctype html><html><head><title>{html.escape(title)}</title>{_STYLE}</head><body>{body}</body></html>")
+def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    return HTMLResponse(f"<!doctype html><html><head><title>{html.escape(title)}</title>{_STYLE}</head><body>{body}</body></html>",
+                        status_code=status)
+
+
+def _issue_code(request: Request, params: dict, member: str, granted: list, login: str) -> RedirectResponse:
+    """The member has signed in and approved: send the app back an authorization code.
+
+    Shared by both sign-in methods (demo password and Cognito), so everything
+    after sign-in is identical however the member proved who they are.
+    """
+    code = secrets.token_urlsafe(32)
+    request.app.state.store.codes[code] = {
+        "client_id": params["client_id"], "redirect_uri": params["redirect_uri"], "patient": member,
+        "scope": " ".join(granted), "code_challenge": params["code_challenge"],
+        "exp": time.time() + CODE_TTL}
+    request.app.state.audit.record(event="authorize", client_id=params["client_id"], patient=member,
+                                   scope=" ".join(granted), login=login)
+    return RedirectResponse(_with_query(params["redirect_uri"], {"code": code, "state": params.get("state", "")}),
+                            status_code=302)
 
 
 def _login_page(params: dict, client: dict, granted: list, members: list, error: str = "") -> HTMLResponse:
@@ -200,6 +224,10 @@ async def authorize_page(request: Request):
         return _page("Error", f'<p class="err">{html.escape(str(e))}</p>')
     except RedirectError as e:
         return RedirectResponse(e.url, status_code=302)
+    if request.app.state.settings.login_mode == "cognito":
+        # Deployed: the member signs in with the real identity provider (idp.py).
+        from .idp import start_login
+        return start_login(request, params)
     try:
         members = await list_members(request)
     except Exception:
@@ -211,6 +239,11 @@ async def authorize_page(request: Request):
 async def authorize_submit(request: Request):
     form = dict(await request.form())
     settings = request.app.state.settings
+    if settings.login_mode != "demo":
+        # The demo password form does not exist outside demo mode, whatever is posted to it.
+        request.app.state.audit.record(event="login_failed", client_id=form.get("client_id"),
+                                       reason="demo password sign-in is disabled")
+        return _page("Not found", '<p class="err">Not found.</p>', status=404)
     try:
         client, granted = validate_authorize(form, settings)
     except PageError as e:
@@ -226,15 +259,10 @@ async def authorize_submit(request: Request):
     members = await list_members(request)
     member = form.get("member", "")
     if form.get("password") != settings.demo_password or member not in {m for m, _ in members}:
+        request.app.state.audit.record(event="login_failed", client_id=form["client_id"],
+                                       reason="wrong demo password or unknown member")
         return _login_page(form, client, granted, members, error="Sign-in failed. The demo password is set by DEMO_PASSWORD.")
-
-    code = secrets.token_urlsafe(32)
-    request.app.state.store.codes[code] = {
-        "client_id": form["client_id"], "redirect_uri": redirect_uri, "patient": member,
-        "scope": " ".join(granted), "code_challenge": form["code_challenge"],
-        "exp": time.time() + CODE_TTL}
-    request.app.state.audit.record(event="authorize", client_id=form["client_id"], patient=member, scope=" ".join(granted))
-    return RedirectResponse(_with_query(redirect_uri, {"code": code, "state": state}), status_code=302)
+    return _issue_code(request, form, member, granted, login="demo")
 
 
 def _token_error(error: str, description: str, status: int = 400):

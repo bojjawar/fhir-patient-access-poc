@@ -1,0 +1,6 @@
+# Send only what the loader image needs to the Docker build (not .git or old exports).
+*
+!gateway/requirements.txt
+!gateway/load_synthea.py
+!gateway/create_attribution_group.py
+!data/output/fhir
