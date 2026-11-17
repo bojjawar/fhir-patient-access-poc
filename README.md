@@ -14,33 +14,239 @@ A working proof of concept for the **CMS-0057-F Patient Access API**: a health p
 - **Prior Authorization API (Phase 4):** a provider checks whether a service needs prior authorization, reads the documentation requirements, submits the request and gets an answer: approved, denied with a specific reason, or pended for a reviewer. The member sees every decision in the member app.
 - **AWS deployment (Phase 5):** Terraform for ECS Fargate, RDS, API Gateway and Cognito, with real member sign-in, HAPI kept private, secrets in Parameter Store, and one command to stop it when not demoing.
 
-## Architecture (C4 container view)
+## Architecture (C4 model)
+
+Four levels of the [C4 model](https://c4model.com), from the outside in. Colours follow the C4 convention: dark blue for people, blue for this system and its parts, grey for things outside it.
+
+### Level 1: System context
+
+Who uses the payer platform, and through which of the four CMS-0057-F APIs.
 
 ```mermaid
 flowchart TB
-    member([Member]) -->|uses| app[Member app<br/>FastAPI :8501]
-    app -->|SMART auth + FHIR calls| gw
-    prov[Provider backend<br/>provider-client] -->|signed JWT + bulk export| gw
-    newpayer[New payer backend<br/>payer-client] -->|signed JWT + member-match + consent| gw
-    prov -->|prior authorization: check, submit, inquire| gw
-    subgraph platform[Payer FHIR platform]
-        gw[SMART gateway :8000<br/>auth server · policy · audit]
-        hapi[(HAPI FHIR R4 :8080)]
-        db[(Postgres)]
-        gw -->|filtered reads| hapi --> db
-    end
-    synthea[Synthea generator] -->|transaction bundles| hapi
+    member(["<b>Member</b><br/>[Person]<br/>Has coverage with the health plan"])
+    reviewer(["<b>Utilization reviewer</b><br/>[Person]<br/>Decides pended prior authorizations"])
+    app["<b>Third-party member app</b><br/>[External system]<br/>Health wallet the member chooses"]
+    ehr["<b>Provider system</b><br/>[External system]<br/>EHR or population health tool at a practice"]
+    newplan["<b>New health plan</b><br/>[External system]<br/>Where the member enrols next"]
+    platform["<b>Payer FHIR platform</b><br/>[Software system: this POC]<br/>Exposes member, claims and clinical data<br/>through the four CMS-0057-F APIs"]
+    idp["<b>Member identity provider</b><br/>[External system: Amazon Cognito]<br/>Member sign-in"]
+    core["<b>Core payer systems</b><br/>[External system: Synthea stands in]<br/>Enrolment, claims, clinical and UM data"]
+
+    member -->|"uses"| app
+    member -->|"signs in"| idp
+    app -->|"Patient Access API<br/>[SMART on FHIR]"| platform
+    ehr -->|"Provider Access API<br/>[Bulk FHIR, signed JWT]"| platform
+    ehr -->|"Prior Authorization API<br/>[CDS Hooks, FHIR operations]"| platform
+    newplan -->|"Payer-to-Payer API<br/>[member-match + Consent]"| platform
+    reviewer -->|"decides pended requests"| platform
+    platform -->|"delegates sign-in<br/>[OpenID Connect]"| idp
+    core -->|"member data<br/>[FHIR R4 bundles]"| platform
+
+    classDef person fill:#08427b,stroke:#052e56,color:#fff
+    classDef system fill:#1168bd,stroke:#0b4884,color:#fff
+    classDef external fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+    class member,reviewer person
+    class platform system
+    class app,ehr,newplan,idp,core external
 ```
+
+### Level 2: Containers
+
+What the platform is made of. The same containers run locally (Docker Compose) and on AWS (ECS Fargate).
+
+```mermaid
+flowchart TB
+    member(["<b>Member</b><br/>[Person]"])
+    reviewer(["<b>Utilization reviewer</b><br/>[Person]"])
+    app["<b>member-app</b><br/>[Container: Python, FastAPI]<br/>Demo third-party app,<br/>server-side PKCE client"]
+    prov["<b>provider-client</b><br/>[Container: Python CLI]<br/>Demo provider backend:<br/>bulk export, prior auth"]
+    payer["<b>payer-client</b><br/>[Container: Python CLI]<br/>Demo new payer:<br/>member-match, record transfer"]
+    idp["<b>Cognito</b><br/>[External system]<br/>Member sign-in (AWS only)"]
+    loader["<b>Synthea + loader</b><br/>[Container: Java, Python]<br/>Generates and loads<br/>synthetic members"]
+
+    subgraph platform["Payer FHIR platform"]
+        gw["<b>gateway</b><br/>[Container: Python, FastAPI]<br/>SMART authorization server,<br/>policy enforcement point, audit"]
+        hapi["<b>HAPI FHIR</b><br/>[Container: Java, HAPI JPA server]<br/>FHIR R4 store and<br/>bulk export engine"]
+        db[("<b>Database</b><br/>[Container: PostgreSQL 16 / RDS]<br/>HAPI's storage")]
+        audit[("<b>Audit log</b><br/>[JSON lines / CloudWatch Logs]<br/>Every access decision")]
+    end
+
+    member -->|"uses"| app
+    member -->|"signs in"| idp
+    app -->|"sign-in, token, FHIR reads<br/>[HTTPS, SMART on FHIR]"| gw
+    prov -->|"bulk export, prior auth<br/>[HTTPS, signed JWT]"| gw
+    payer -->|"member-match, everything<br/>[HTTPS, signed JWT]"| gw
+    gw -->|"verifies sign-in<br/>[OpenID Connect]"| idp
+    gw -->|"rewritten requests,<br/>filtered responses<br/>[HTTP, FHIR REST]"| hapi
+    gw -->|"writes"| audit
+    hapi -->|"[JDBC]"| db
+    loader -->|"transaction bundles<br/>[FHIR REST]"| hapi
+    reviewer -->|"review_prior_auth.py"| hapi
+
+    classDef person fill:#08427b,stroke:#052e56,color:#fff
+    classDef container fill:#438dd5,stroke:#2e6295,color:#fff
+    classDef external fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+    class member,reviewer person
+    class gw,hapi,db,audit container
+    class app,prov,payer,idp,loader external
+    style platform fill:none,stroke:#1168bd,stroke-dasharray:6 4
+```
+
+The demo apps are drawn grey because, in a real deployment, they belong to other organisations.
 
 | Container | Role in a real payer stack |
 |---|---|
-| `gateway` (auth part) | Member IdP + SMART authorization server (in production: Okta, Cognito, Keycloak with SMART extensions) |
+| `gateway` (auth part) | SMART authorization server, delegating member sign-in to the member identity provider (in production: Okta, Cognito, Keycloak with SMART extensions) |
 | `gateway` (FHIR part) | API gateway + policy enforcement point |
 | `hapi` + `db` | FHIR server / clinical data repository (in production: HealthLake, Azure Health Data Services, or a vendor FHIR server) |
-| `synthea` | Stands in for the integration layer that maps MMIS / claims / UM data to FHIR |
+| Cognito | Member identity provider. In production, plus identity proofing before an account is linked to a member |
+| `synthea` + loader | Stand in for the integration layer that maps MMIS / claims / UM data to FHIR |
 | `member-app` | A third-party app the member chooses |
-| `provider-client` | A provider organisation's backend (EHR or population-health system) pulling data for its attributed patients |
+| `provider-client` | A provider organisation's backend (EHR or population-health system) pulling data for its attributed patients and requesting prior authorization |
 | `payer-client` | Another health plan's backend, fetching the history of a member who has just enrolled with it |
+
+### Level 3: Components of the gateway
+
+Where each rule lives. Requests are routed by the kind of token: a member token (it carries a `patient` claim) goes through the member rules; a system token goes to the module for the client's registered role.
+
+```mermaid
+flowchart TB
+    app["<b>member-app</b><br/>[Container]"]
+    backends["<b>provider-client, payer-client</b><br/>[Containers]"]
+    idp["<b>Cognito</b><br/>[External system]"]
+    hapi[("<b>HAPI FHIR</b><br/>[Container]")]
+
+    subgraph gateway["gateway [Container: Python, FastAPI]"]
+        auth["<b>auth.py</b><br/>[Component]<br/>SMART authorize and token:<br/>PKCE, codes, refresh rotation,<br/>signed client assertions"]
+        idpc["<b>idp.py</b><br/>[Component]<br/>Cognito sign-in, id_token check,<br/>account-to-member link"]
+        proxy["<b>fhir_proxy.py</b><br/>[Component]<br/>FHIR endpoint: verifies the token,<br/>routes by token type"]
+        policy["<b>policy.py</b><br/>[Component]<br/>All access rules,<br/>as pure functions"]
+        bulk["<b>bulk.py</b><br/>[Component]<br/>Provider Access:<br/>Group bulk export"]
+        p2p["<b>p2p.py</b><br/>[Component]<br/>Payer-to-Payer: member-match,<br/>consent-gated record"]
+        pa["<b>prior_auth.py</b><br/>[Component]<br/>Prior Authorization: CDS hook,<br/>submit, inquire"]
+        rules["<b>pa_rules.py</b><br/>[Component]<br/>Coverage rules and decisions"]
+        audit["<b>audit.py</b><br/>[Component]<br/>Audit records and usage metrics"]
+    end
+
+    app -->|"authorize, token"| auth
+    backends -->|"token<br/>[signed JWT]"| auth
+    auth -->|"Cognito mode"| idpc
+    idpc -->|"OIDC code flow"| idp
+    app -->|"FHIR reads"| proxy
+    backends -->|"FHIR operations"| proxy
+    backends -->|"CDS hook"| pa
+    proxy -->|"member token"| policy
+    proxy -->|"provider token"| bulk
+    proxy -->|"provider token"| pa
+    proxy -->|"payer token"| p2p
+    bulk --> policy
+    p2p --> policy
+    pa --> policy
+    pa --> rules
+    idpc -.->|"records decisions<br/>(like every component)"| audit
+    proxy -->|"FHIR REST"| hapi
+    bulk --> hapi
+    p2p --> hapi
+    pa --> hapi
+
+    classDef component fill:#85bbf0,stroke:#5d82a8,color:#000
+    classDef container fill:#438dd5,stroke:#2e6295,color:#fff
+    classDef external fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+    class auth,idpc,proxy,policy,bulk,p2p,pa,rules,audit component
+    class app,backends,hapi container
+    class idp external
+    style gateway fill:none,stroke:#438dd5,stroke-dasharray:6 4
+```
+
+| Component | Responsibility | Security rules it enforces (see "Security rules" below) |
+|---|---|---|
+| `auth.py` | SMART authorization server for members; token endpoint for backend clients | 6, 8 |
+| `idp.py` | Member sign-in through Cognito on AWS | 22, 23, 24 |
+| `fhir_proxy.py` | The FHIR endpoint: token check, routing, response filter | 1, 3, 5, 7 |
+| `policy.py` | Every access rule, as pure functions with no I/O | 1–6, 9, 10, 12–14, 16, 17, 19 |
+| `bulk.py` | Provider Access bulk export | 9, 10, 11, 16 |
+| `p2p.py` | Payer-to-Payer exchange | 12–16 |
+| `prior_auth.py` | Prior Authorization API | 17–20 |
+| `pa_rules.py` | Business rules for prior authorization (not access control) | 21 |
+| `audit.py` | Audit log and `/admin/metrics` | records every decision |
+
+### Level 4: Deployment
+
+**Local** (Docker Compose on a laptop):
+
+```mermaid
+flowchart LR
+    browser(["<b>Browser</b>"])
+    subgraph laptop["Laptop: Docker Desktop"]
+        app["<b>member-app</b><br/>:8501"]
+        gw["<b>gateway</b><br/>:8000"]
+        hapi["<b>HAPI FHIR</b><br/>:8080, open for loading<br/>(local only)"]
+        db[("<b>Postgres 16</b>")]
+        tools["<b>tools profile</b><br/>synthea, provider-client,<br/>payer-client"]
+    end
+    browser --> app
+    browser -->|"sign-in page"| gw
+    app --> gw
+    gw --> hapi
+    hapi --> db
+    tools --> gw
+
+    classDef person fill:#08427b,stroke:#052e56,color:#fff
+    classDef container fill:#438dd5,stroke:#2e6295,color:#fff
+    classDef external fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+    class browser person
+    class app,gw,hapi,db container
+    class tools external
+    style laptop fill:none,stroke:#666,stroke-dasharray:6 4
+```
+
+**AWS** (Terraform in `deploy/aws`, see Phase 5 below). Only API Gateway faces the internet. Security groups allow exactly the arrows shown inside the VPC.
+
+```mermaid
+flowchart TB
+    browser(["<b>Member's browser</b>"])
+    backends(["<b>Provider and payer backends</b>"])
+
+    subgraph aws["AWS account, us-east-1"]
+        apigw["<b>API Gateway HTTP API</b><br/>HTTPS, throttled"]
+        cognito["<b>Cognito user pool</b><br/>hosted sign-in"]
+        support["<b>ECR</b> · <b>SSM Parameter Store</b> · <b>CloudWatch Logs</b><br/>images, secrets and logs for the tasks"]
+        subgraph vpc["VPC, no NAT, no inbound"]
+            link["<b>VPC link</b>"]
+            map["<b>Cloud Map</b><br/>private DNS fhir-poc.internal"]
+            subgraph ecs["ECS Fargate cluster"]
+                gw["<b>gateway</b><br/>0.25 vCPU, 0.5 GB"]
+                app["<b>member-app</b><br/>0.25 vCPU, 0.5 GB"]
+                hapi["<b>HAPI FHIR</b><br/>1 vCPU, 2 GB"]
+                loader["<b>loader</b><br/>one-off task"]
+            end
+            rds[("<b>RDS Postgres 16</b><br/>db.t4g.micro, not public")]
+        end
+    end
+
+    browser -->|"HTTPS"| apigw
+    backends -->|"HTTPS"| apigw
+    browser -->|"sign in"| cognito
+    apigw --> link
+    link -->|"finds tasks via"| map
+    link -->|"gateway paths"| gw
+    link -->|"everything else"| app
+    gw -->|"hapi.fhir-poc.internal:8080"| hapi
+    loader --> hapi
+    hapi -->|"5432"| rds
+    gw -->|"verify id_token"| cognito
+
+    classDef person fill:#08427b,stroke:#052e56,color:#fff
+    classDef container fill:#438dd5,stroke:#2e6295,color:#fff
+    classDef infra fill:#e8f0fa,stroke:#438dd5,color:#000
+    class browser,backends person
+    class gw,app,hapi,loader,rds container
+    class apigw,cognito,support,link,map infra
+    style aws fill:none,stroke:#666,stroke-dasharray:6 4
+    style vpc fill:none,stroke:#1168bd,stroke-dasharray:4 4
+    style ecs fill:none,stroke:#438dd5
+```
 
 ## Run it
 
@@ -162,21 +368,7 @@ Then sign in to the member app as that patient to see the decisions.
 
 ## Deploy to AWS (Phase 5)
 
-The same containers run on AWS, defined as Terraform in `deploy/aws`, with real member sign-in through Amazon Cognito.
-
-```mermaid
-flowchart LR
-    browser([Member's browser]) --> api
-    prov([Provider / payer backends]) --> api
-    api[API Gateway HTTP API<br/>HTTPS, throttled] -->|VPC link| gw[gateway<br/>Fargate]
-    api -->|VPC link| app[member-app<br/>Fargate]
-    browser -->|sign in| cognito[Cognito<br/>hosted sign-in]
-    gw -->|verify id_token| cognito
-    subgraph private[Private: no route from the internet]
-        hapi[HAPI FHIR<br/>Fargate] --> rds[(RDS Postgres)]
-    end
-    gw --> hapi
-```
+The same containers run on AWS, defined as Terraform in `deploy/aws`, with real member sign-in through Amazon Cognito. The AWS deployment diagram is in "Architecture (C4 model)", level 4.
 
 | Piece | AWS service | Why this choice |
 |---|---|---|
