@@ -176,7 +176,9 @@ def _first_attributed_patient() -> str:
     """A patient of ours to ask about: the first one in the last bulk export."""
     if os.path.isdir(EXPORT_DIR):
         for name in sorted(os.listdir(EXPORT_DIR)):
-            if name.startswith("Patient-"):
+            # Only the export's own NDJSON files: ignore anything else saved in the
+            # folder (e.g. a pretty-printed copy someone made to read it).
+            if name.startswith("Patient-") and name.endswith(".ndjson"):
                 with open(os.path.join(EXPORT_DIR, name), encoding="utf-8") as f:
                     return json.loads(f.readline())["id"]
     sys.exit("Give a patient id, or run the 'export' command first so there is a patient list to pick from.")
